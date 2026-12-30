@@ -1,323 +1,151 @@
-"""Minimal client for the Hermes Agent API server (OpenAI Responses API)."""
-
-from __future__ import annotations
+"""Single-use requests to the private turn bridge. No retries, proxy or trust store."""
 
 import asyncio
-import codecs
-from collections.abc import AsyncIterator
+from collections.abc import Callable
 from dataclasses import dataclass
+from ipaddress import IPv4Address, IPv4Network
 import json
-import logging
-import time
-from typing import Any
+import os
+from pathlib import Path
+import re
+import ssl
 
 import aiohttp
 
-_LOGGER = logging.getLogger(__name__)
+TAILNET = IPv4Network("100.64.0.0/10")
+MAX_AUDIO = 30 * 24000 * 2
+MAX_JSON = 8192
+TURN_TIMEOUT = 225
 
 
-class HermesError(Exception):
-    """Base error talking to Hermes."""
+@dataclass(frozen=True, slots=True, repr=False)
+class Reply:
+    pcm: bytes = b""
+    question: bool = False
+    text: str = ""
 
 
-class HermesAuthError(HermesError):
-    """The API key was rejected."""
+def endpoint(host: str, port: int) -> str:
+    if not isinstance(host, str) or IPv4Address(host) not in TAILNET:
+        raise ValueError
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError
+    return f"https://{host}:{port}/turn/"
 
 
-class HermesConnectionError(HermesError):
-    """Hermes could not be reached or timed out."""
+def client_tls(directory: str) -> ssl.SSLContext:
+    """Load a dedicated, owner-only bundle off the event loop."""
+    root = Path(directory)
+    if not root.is_absolute() or root.resolve(strict=True) != root or not root.is_dir():
+        raise ValueError
+    if any((p / ".git").exists() for p in (root, *root.parents)):
+        raise ValueError
+    ca, cert, key = (root / f for f in ("ca.pem", "client.pem", "client.key"))
+    for path in (root, ca, cert, key):
+        info = path.lstat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o077 or path.is_symlink():
+            raise ValueError
+        if path != root and (not path.is_file() or info.st_nlink != 1):
+            raise ValueError
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_3
+    context.load_verify_locations(cafile=ca)
+    context.load_cert_chain(cert, key, password=lambda: b"")
+    return context
 
 
-@dataclass(frozen=True, slots=True)
-class TextDelta:
-    """A piece of the assistant's reply, as Hermes writes it."""
+def _single_field(pairs):
+    if len(pairs) != 1:
+        raise ValueError
+    return dict(pairs)
 
-    text: str
+
+def decode(kind: str, mime: str, flags: list[str], body: bytes) -> Reply | None:
+    """Reject cross-modality responses, including text returned for speech."""
+    if kind == "pcm" and mime == "application/octet-stream":
+        if flags not in (["0"], ["1"]) or not 0 < len(body) <= MAX_AUDIO or len(body) % 2:
+            raise ValueError
+        return Reply(pcm=body, question=flags == ["1"])
+    if mime != "application/json" or flags or len(body) > MAX_JSON:
+        raise ValueError
+    obj = json.loads(body.decode("utf-8"), object_pairs_hook=_single_field)
+    if obj in ({"action": "stop"}, {"action": "retire"}):
+        return None
+    if kind == "typed" and isinstance(obj, dict) and obj.keys() == {"text"}:
+        text = obj["text"]
+        if isinstance(text, str) and text.strip() and len(text) <= 600:
+            text.encode("utf-8")
+            return Reply(text=text)
+    raise ValueError
 
 
-class HermesClient:
-    """Talks to a Hermes Agent gateway's API server."""
+class Bridge:
+    def __init__(self, host: str, port: int, tls: ssl.SSLContext) -> None:
+        self._base = endpoint(host, port)
+        self._tls = tls
 
-    def __init__(
-        self,
-        session: aiohttp.ClientSession,
-        url: str,
-        api_key: str,
-    ) -> None:
-        self._session = session
-        self._base = url.rstrip("/")
-        if self._base.endswith("/v1"):
-            self._base = self._base[: -len("/v1")]
-        self._api_key = api_key
+    async def send(
+        self, nonce: str, kind: str, body: bytes, permitted: Callable[[], bool]
+    ) -> Reply | None:
+        if not re.fullmatch("[a-f0-9]{32}", nonce) or not permitted():
+            raise ValueError
+        if kind == "typed":
+            mime = "text/plain"
+            if len(body) > 8000 or not 1 <= len(body.decode().strip()) <= 2000:
+                raise ValueError
+        elif kind == "pcm" and 3200 <= len(body) <= 960000 and not len(body) % 2 and any(body):
+            mime = "application/octet-stream"
+        elif kind == "stop" and not body:
+            mime = "application/octet-stream"
+        else:
+            raise ValueError
 
-    def _headers(self, session_key: str | None = None) -> dict[str, str]:
-        headers = {"Authorization": f"Bearer {self._api_key}"}
-        if session_key:
-            headers["X-Hermes-Session-Key"] = session_key
-        return headers
+        async def check(*_args) -> None:
+            # The TLS handshake can outlive the satellite's permission to send.
+            if not permitted():
+                raise ValueError
 
-    async def async_validate(self) -> None:
-        """Check reachability and the API key via GET /v1/models."""
+        trace = aiohttp.TraceConfig()
+        trace.on_request_headers_sent.append(check)
+        trace.on_request_chunk_sent.append(check)
+        timeout = 3 if kind == "stop" else TURN_TIMEOUT
+        async with (
+            asyncio.timeout(timeout),
+            aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(ssl=self._tls, force_close=True),
+                trust_env=False,
+                cookie_jar=aiohttp.DummyCookieJar(),
+                auto_decompress=False,
+                trace_configs=[trace],
+                timeout=aiohttp.ClientTimeout(total=timeout, connect=5),
+            ) as client,
+            client.post(
+                self._base + kind,
+                headers={"X-Turn": nonce, "Content-Type": mime, "Accept-Encoding": "identity"},
+                data=body,
+                allow_redirects=False,
+            ) as response,
+        ):
+            headers = response.headers
+            if (response.status != 200 or "Content-Encoding" in headers
+                    or len(headers.getall("Content-Type", [])) != 1):
+                raise ValueError
+            if kind == "stop":
+                return None
+            mime = response.content_type
+            limit = MAX_AUDIO if kind == "pcm" and mime == "application/octet-stream" else MAX_JSON
+            if (response.content_length or 0) > limit:
+                raise ValueError
+            data = bytearray()
+            async for part in response.content.iter_chunked(16384):
+                if len(data) + len(part) > limit or not permitted():
+                    raise ValueError
+                data.extend(part)
+            return decode(kind, mime, headers.getall("X-Question", []), bytes(data))
+
+    async def stop(self, nonce: str) -> None:
         try:
-            async with self._session.get(
-                f"{self._base}/v1/models",
-                headers=self._headers(),
-                timeout=aiohttp.ClientTimeout(total=10),
-            ) as resp:
-                if resp.status in (401, 403):
-                    raise HermesAuthError("Invalid API_SERVER_KEY")
-                resp.raise_for_status()
-        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
-            raise HermesConnectionError(str(err)) from err
-
-    async def async_health(self) -> dict[str, Any]:
-        """Return the gateway's health report.
-
-        GET /health/detailed needs the API key and has readiness checks and
-        platform states; gateways without it only have the public GET /health.
-        """
-        data = await self._async_get_json("/health/detailed")
-        if data is None:
-            data = await self._async_get_json("/health")
-        if not isinstance(data, dict):
-            raise HermesError("Health check returned no report")
-        return data
-
-    async def _async_get_json(self, path: str) -> Any:
-        """GET a JSON endpoint, or None if the gateway doesn't have it."""
-        try:
-            async with self._session.get(
-                f"{self._base}{path}",
-                headers=self._headers(),
-                timeout=aiohttp.ClientTimeout(total=10),
-            ) as resp:
-                if resp.status in (401, 403):
-                    raise HermesAuthError("Invalid API_SERVER_KEY")
-                if resp.status == 404:
-                    return None
-                resp.raise_for_status()
-                return await resp.json(content_type=None)
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as err:
-            raise HermesConnectionError(str(err) or type(err).__name__) from err
-
-    async def async_respond(
-        self,
-        text: str,
-        *,
-        conversation: str,
-        instructions: str | None,
-        model: str | None,
-        session_key: str | None,
-        timeout: float,
-    ) -> str:
-        """Run one agent turn and return the assistant's final text."""
-        payload: dict[str, Any] = {
-            "input": text,
-            "conversation": conversation,
-            "store": True,
-        }
-        if instructions:
-            payload["instructions"] = instructions
-        if model:
-            payload["model"] = model
-        _LOGGER.debug("[timing] Sending to %s: %r", conversation, text)
-        sent = headers_at = time.monotonic()
-
-        try:
-            async with self._session.post(
-                f"{self._base}/v1/responses",
-                json=payload,
-                headers=self._headers(session_key),
-                timeout=aiohttp.ClientTimeout(total=timeout),
-            ) as resp:
-                headers_at = time.monotonic()
-                _LOGGER.debug(
-                    "[timing] Hermes responded with HTTP %s after %.2f s",
-                    resp.status,
-                    headers_at - sent,
-                )
-                if resp.status in (401, 403):
-                    raise HermesAuthError("Invalid API_SERVER_KEY")
-                try:
-                    data = await resp.json(content_type=None)
-                except ValueError:
-                    data = None
-                if not isinstance(data, dict):
-                    raise HermesError(f"HTTP {resp.status}: non-JSON response")
-                if resp.status >= 400:
-                    error = data.get("error")
-                    message = error.get("message") if isinstance(error, dict) else error
-                    raise HermesError(f"HTTP {resp.status}: {message}")
-        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
-            raise HermesConnectionError(str(err) or type(err).__name__) from err
-
-        reply = extract_output_text(data)
-        _LOGGER.debug(
-            "[timing] Hermes reply body read in %.2f s, %.2f s total, in %s: %r",
-            time.monotonic() - headers_at,
-            time.monotonic() - sent,
-            conversation,
-            reply,
-        )
-        return reply
-
-    async def async_respond_stream(
-        self,
-        text: str,
-        *,
-        conversation: str,
-        instructions: str | None,
-        model: str | None,
-        session_key: str | None,
-        timeout: float,
-    ) -> AsyncIterator[TextDelta]:
-        """Run one agent turn and yield the reply as Hermes writes it.
-
-        The same errors async_respond raises can arrive after some text was
-        already yielded. A gateway too old to stream answers with plain JSON,
-        which arrives as a single delta.
-        """
-        payload: dict[str, Any] = {
-            "input": text,
-            "conversation": conversation,
-            "store": True,
-            "stream": True,
-        }
-        if instructions:
-            payload["instructions"] = instructions
-        if model:
-            payload["model"] = model
-        _LOGGER.debug("[timing] Sending to %s: %r", conversation, text)
-        sent = time.monotonic()
-
-        try:
-            async with self._session.post(
-                f"{self._base}/v1/responses",
-                json=payload,
-                headers=self._headers(session_key),
-                timeout=aiohttp.ClientTimeout(total=timeout),
-            ) as resp:
-                if resp.status in (401, 403):
-                    raise HermesAuthError("Invalid API_SERVER_KEY")
-                if "text/event-stream" not in (resp.content_type or ""):
-                    async for delta in self._respond_json(resp, conversation, sent):
-                        yield delta
-                    return
-                if resp.status >= 400:
-                    await self._raise_http_error(resp)
-                _LOGGER.debug(
-                    "[timing] Hermes responded with HTTP %s after %.2f s",
-                    resp.status,
-                    time.monotonic() - sent,
-                )
-                decoder = codecs.getincrementaldecoder("utf-8")()
-                buf = ""
-                event = ""
-                async for chunk in resp.content:
-                    buf += decoder.decode(chunk)
-                    while "\n" in buf:
-                        line, buf = buf.split("\n", 1)
-                        if not line:
-                            event = ""
-                            continue
-                        if line.startswith(":"):
-                            continue  # keepalive comment
-                        if line.startswith("event:"):
-                            event = line[6:].strip()
-                            continue
-                        if not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        if data == "[DONE]":
-                            return
-                        try:
-                            frame = json.loads(data)
-                        except ValueError:
-                            continue
-                        if not isinstance(frame, dict):
-                            continue
-                        kind = frame.get("type") or event
-                        if kind == "response.output_text.delta":
-                            piece = frame.get("delta")
-                            if isinstance(piece, str) and piece:
-                                yield TextDelta(piece)
-                        elif kind == "response.failed":
-                            raise HermesError(_failed_message(frame))
-        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
-            raise HermesConnectionError(str(err) or type(err).__name__) from err
-
-    async def _respond_json(
-        self, resp: aiohttp.ClientResponse, conversation: str, sent: float
-    ) -> AsyncIterator[TextDelta]:
-        """Yield a plain JSON answer as one delta: a gateway that ignores stream."""
-        _LOGGER.debug(
-            "[timing] Hermes responded with HTTP %s after %.2f s",
-            resp.status,
-            time.monotonic() - sent,
-        )
-        try:
-            data = await resp.json(content_type=None)
-        except ValueError:
-            data = None
-        if not isinstance(data, dict):
-            raise HermesError(f"HTTP {resp.status}: non-JSON response")
-        if resp.status >= 400:
-            error = data.get("error")
-            message = error.get("message") if isinstance(error, dict) else error
-            raise HermesError(f"HTTP {resp.status}: {message}")
-        reply = extract_output_text(data)
-        _LOGGER.debug(
-            "[timing] Hermes reply body read in %.2f s total, in %s: %r",
-            time.monotonic() - sent,
-            conversation,
-            reply,
-        )
-        if reply:
-            yield TextDelta(reply)
-
-    async def _raise_http_error(self, resp: aiohttp.ClientResponse) -> None:
-        """Raise the error an HTTP error status carries in its JSON body."""
-        try:
-            data = await resp.json(content_type=None)
-        except ValueError:
-            data = None
-        if not isinstance(data, dict):
-            raise HermesError(f"HTTP {resp.status}: non-JSON response")
-        error = data.get("error")
-        message = error.get("message") if isinstance(error, dict) else error
-        raise HermesError(f"HTTP {resp.status}: {message}")
-
-
-def extract_output_text(data: dict[str, Any]) -> str:
-    """Return the text of the last assistant message in a Responses payload.
-
-    Hermes replays already-executed tool calls as function_call /
-    function_call_output items before the final message, so only the last
-    message item is the spoken answer.
-    """
-    for item in reversed(_list(data.get("output"))):
-        if not isinstance(item, dict) or item.get("type") != "message":
-            continue
-        parts = [
-            part.get("text")
-            for part in _list(item.get("content"))
-            if isinstance(part, dict) and part.get("type") in ("output_text", "text")
-        ]
-        text = "".join(p for p in parts if isinstance(p, str)).strip()
-        if text:
-            return text
-    return ""
-
-
-def _failed_message(frame: dict[str, Any]) -> str:
-    """The error text of a response.failed event."""
-    response = frame.get("response")
-    error = response.get("error") if isinstance(response, dict) else None
-    if isinstance(error, dict):
-        error = error.get("message")
-    return str(error) if error else "The agent run failed."
-
-
-def _list(value: Any) -> list[Any]:
-    """The value if it is a list, else empty, for loosely shaped JSON."""
-    return value if isinstance(value, list) else []
+            await self.send(nonce, "stop", b"", lambda: True)
+        except Exception:
+            # Local revocation never waits for, or depends on, remote success.
+            pass

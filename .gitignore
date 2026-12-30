@@ -2,3 +2,25 @@ __pycache__/
 .venv/
 .pytest_cache/
 .ruff_cache/
+
+# Operator-owned data must live outside this checkout.
+.env
+.env.*
+*.key
+*.pem
+*.pub
+*.p12
+*.sock
+*.db
+*.db-*
+*.sqlite*
+*.wav
+*.pcm
+*.mp3
+*.ogg
+*.log
+*.tgz
+config.json
+.storage/
+recovery/
+pair/

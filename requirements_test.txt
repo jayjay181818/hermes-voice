@@ -1,11 +1,7 @@
-# Pins Home Assistant 2026.9.3.
-pytest-homeassistant-custom-component==0.13.366
-
-# Needed by the conversation and assist_pipeline components the tests load.
-gazetteer-matcher==1.2.0
-ha-ffmpeg==3.2.2
-hassil==3.12.1
-home-assistant-intents==2026.9.17
-mutagen==1.48.1
-pymicro-vad==2.1.0
-pyspeex-noise==2.0.1
+# Direct pins for the bridge and its isolated unittest fixtures, Python 3.14.
+# Not a transitive lock. Do not install these into Home Assistant. Native
+# audio qualification uses checks/native_audio.py in a separate Core replica.
+aiohttp==3.14.5
+cryptography==50.0.2
+multidict==6.9.1
+python-dotenv==1.2.4

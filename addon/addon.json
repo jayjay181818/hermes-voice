@@ -1,0 +1,18 @@
+{
+  "id": "hermes-voice",
+  "version": "0.1.0",
+  "command": ["hermes-voice"],
+  "ports": [],
+  "root": false,
+  "memory_mb": 24,
+  "api": 1,
+  "capabilities": ["talk", "settings"],
+  "talk": {"sends": "To your own computer, which sends it to OpenAI GPT-Live on your API key. OpenAI bills you for it"},
+  "settings": {
+    "fields": [
+      {"key": "relay", "label": "Relay address and port", "type": "string", "max": 64},
+      {"key": "trust", "label": "Relay certificate authority", "type": "string", "max": 1024},
+      {"key": "identity", "label": "This speaker's identity", "type": "secret", "max": 1024}
+    ]
+  }
+}

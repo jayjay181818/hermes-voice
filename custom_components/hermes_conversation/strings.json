@@ -1,111 +1,25 @@
 {
+  "title": "Hermes Private Turns",
   "config": {
     "step": {
       "user": {
-        "title": "Connect to Hermes Agent",
-        "description": "Enter the address of the Hermes gateway API server (API_SERVER_ENABLED=true), e.g. http://192.168.1.10:8642, and its API_SERVER_KEY.",
+        "title": "Pair a private turn bridge",
+        "description": "Use a dedicated, owner-only directory outside Git containing ca.pem, client.pem and client.key. Only a literal tailnet IPv4 address is accepted. Do not enter certificate contents.",
         "data": {
-          "url": "API server URL",
-          "api_key": "API key"
-        }
-      },
-      "reconfigure": {
-        "title": "Reconnect to Hermes Agent",
-        "description": "Change the address of the Hermes gateway API server or its API_SERVER_KEY.",
-        "data": {
-          "url": "API server URL",
-          "api_key": "API key"
-        },
-        "data_description": {
-          "api_key": "Leave empty to keep the current key."
-        }
-      },
-      "reauth_confirm": {
-        "title": "Hermes rejected the API key",
-        "description": "Enter the current API_SERVER_KEY for the Hermes gateway at {url}.",
-        "data": {
-          "api_key": "API key"
+          "satellite": "Dot satellite",
+          "address": "Bridge IPv4 address",
+          "port": "Bridge TLS port",
+          "bundle": "Absolute client bundle directory"
         }
       }
     },
     "error": {
-      "cannot_connect": "Could not reach the Hermes API server.",
-      "invalid_auth": "Hermes rejected the API key.",
-      "unknown": "Unexpected error."
+      "invalid_satellite": "Choose a registered ESPHome satellite.",
+      "invalid_connection": "Check the private address, bundle ownership, permissions and certificates."
     },
     "abort": {
-      "already_configured": "This Hermes server is already configured.",
-      "reconfigure_successful": "Hermes connection updated.",
-      "reauth_successful": "Hermes API key updated."
-    }
-  },
-  "options": {
-    "step": {
-      "init": {
-        "title": "Hermes voice options",
-        "data": {
-          "prompt": "Voice instructions",
-          "model": "Model override",
-          "session_key": "Memory session key",
-          "timeout": "Maximum response time",
-          "handoff_after": "Hand-off after",
-          "stream": "Stream replies",
-          "reset_phrases": "Start-over phrases",
-          "idle_reset_minutes": "New session after idle"
-        },
-        "data_description": {
-          "prompt": "Sent to Hermes as per-request instructions. Keep it asking for short, spoken answers.",
-          "model": "Leave empty to use the gateway's default model.",
-          "session_key": "Sent as X-Hermes-Session-Key to scope long-term memory. Leave empty to turn it off.",
-          "timeout": "Give up on a Hermes request after this long.",
-          "handoff_after": "If Hermes hasn't started speaking within this many seconds (max 29), say it's working on it and announce the answer on the voice device when ready. 0 waits for the answer instead.",
-          "stream": "Let the voice device start speaking as Hermes writes the reply. Text-to-speech engines that stream (Wyoming Piper does) speak sentence by sentence; others read the full reply as before.",
-          "reset_phrases": "Comma-separated phrases that start a fresh Hermes conversation without asking Hermes, e.g. \"start over\". Leave empty to turn this off.",
-          "idle_reset_minutes": "Start a fresh Hermes session when a conversation has had no activity for this many minutes. 0 turns this off."
-        }
-      }
-    }
-  },
-  "entity": {
-    "binary_sensor": {
-      "status": {
-        "name": "Status"
-      }
-    },
-    "sensor": {
-      "active_agents": {
-        "name": "Active agents"
-      },
-      "disconnected_platforms": {
-        "name": "Disconnected platforms"
-      },
-      "version": {
-        "name": "Version"
-      }
-    }
-  },
-  "services": {
-    "ask": {
-      "name": "Ask Hermes",
-      "description": "Sends a message to Hermes Agent and waits for the whole answer, however long the agent takes. Unlike the voice assistant, it doesn't add the spoken-reply instructions.",
-      "fields": {
-        "config_entry_id": {
-          "name": "Hermes gateway",
-          "description": "Which gateway to ask. Only needed when more than one is set up."
-        },
-        "message": {
-          "name": "Message",
-          "description": "What to ask or tell Hermes."
-        },
-        "conversation": {
-          "name": "Conversation",
-          "description": "Name of the Hermes conversation to continue. Leave empty to start a new one; the response includes the name it used."
-        },
-        "instructions": {
-          "name": "Instructions",
-          "description": "Extra instructions for this request, such as how to format the answer."
-        }
-      }
+      "already_configured": "Only one private turn bridge is supported. Do not install beside another integration using this domain.",
+      "unsupported_core": "This adapter requires Home Assistant Core 2026.12.3."
     }
   }
 }

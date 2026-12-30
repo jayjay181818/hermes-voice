@@ -1,4 +1,53 @@
-# Hermes Agent Conversation for Home Assistant
+# Hermes Private Turns
+
+**Experimental, not approved for installation.** Based on [Eric Glanz's original integration](https://github.com/ericgla/hermes-agent-home-assistant-voice/tree/fc5194327fa2917c4e46ff738c1c0536acf68f2a) under the [MIT licence](LICENSE). This is a replacement for a fresh installation, not an upgrade. It shares the upstream integration domain.
+
+## Two ways to talk
+
+| | **GPT-Live 1.2 · Cedar** (default) | **Realtime 2.1 Mini · Cedar** (chosen by hand) |
+|---|---|---|
+| Path | Speaker add-on → relay → GPT-Live; Hermes does the thinking | Home Assistant satellite → relay → buffered speech |
+| Feel | Continuous, can be talked over | One question, one finished answer |
+| Permission | One signed, time-limited voice window | Two signed approvals for every exchange |
+| What is spoken | GPT-Live's own wording of Hermes' answer | Hermes' answer, checked word for word |
+
+`python -B -m voice_bridge.choice STATE` shows the choice; with the bridge stopped, `--set` changes it. Neither starts the other, and there is no fallback model or voice. The choice applies to this bridge only.
+
+## Live voice
+
+The [speaker add-on](addon/README.md) carries sound between a TECHO5 speaker and the relay over mutual TLS. It holds no provider or agent credential. The relay decides everything else.
+
+* **Shut by default.** Without an open window the speaker says it is not ready and takes no turn. If a window ends during a conversation, that conversation ends within a fraction of a second. The owner signs a window of up to 12 hours with `operator/review.py`; a restart, its end, or `close` shuts it. Its terms say what that means: anyone near the speaker can talk to personal Hermes, and can hear what it remembers. **A wake word is not authentication.**
+* **No tools.** The [guard](guard/README.md) denies every tool in the voice lane, window or not.
+* **Release comes before the voice model.** Hermes' answer reaches GPT-Live only after its checks. Text with an obvious private detail is withheld: long numbers, phone numbers, email and web addresses, postcodes, street addresses in the usual form, passwords and codes that are named as such. It will miss others, and it does not judge what is personal.
+* **GPT-Live may paraphrase, and may answer small talk itself.** It is instructed to delegate everything of substance and to keep names and numbers. That is an instruction, not a guarantee. Use Mini when exact wording matters.
+* **Talking over it** silences what was queued at once. GPT-Live has no marker for where an answer ends, so if it keeps sending the old sentence, some of that can still be heard once both it and the person have paused, or after 2.5 seconds.
+* **Paid time.** A session opens only once somebody speaks, and closes after 15 quiet seconds, on stop, mute, goodbye, any fault, a 45-second wait for Hermes, or five minutes. `live_daily_minutes` (30) and `hourly_limit` (12 sessions) are booked before a session opens. The final figure is the provider's when it arrives, and otherwise labelled an estimate. There is no automatic reconnection.
+* **An hour of context.** Hermes keeps the conversation for a rolling hour with no paid session open. Goodbye retires it.
+* If Hermes' outcome is unknown after a timeout, the voice stays off until the owner resolves it with `voice_bridge.recovery`. It is never asked twice.
+
+## Buffered turns
+
+The [Assist adapter](custom_components/hermes_conversation/README.md) checks the originating satellite and gates speech locally. The paired host accepts one utterance over mutual TLS, transcribes with `gpt-transcribe`, submits approved text to the [guarded Hermes Responses route](guard/README.md), and asks `gpt-realtime-2.1-mini` to read an approved reply. Only completed, transcript-checked audio goes back to Assist.
+
+* Each exchange needs two separate approvals on a trusted workstation: submission and release. Transcription happens before submission review. Anyone in range can trigger transcription costs.
+* The host keeps a rolling one-hour conversation mapping by default. Reset retires the mapping; it does not erase profile history, memories or provider-side records. Typed Assist has a separate mapping and its text remains visible to HA.
+* Rejected or cancelled replies are not announced later. A missing result after submission requires operator reconciliation, never an automatic retry.
+* Spoken scripts are limited to 240 characters and 40 whitespace-separated words. The bridge withholds longer answers; it never truncates, retries or substitutes another answer. Typed replies allow 600 characters.
+* The renderer must confirm its session settings before it receives the approved script. A completed audio transcript matching the script is mandatory. This checks provider metadata, not the actual pronunciation. Incomplete usage detail produces a `realtime_estimated` entry. Confirm actual charges with the provider.
+
+## Verification
+
+The candidate tests live under `checks/` and `addon/`. `test_live.py` covers the live path with fakes; the add-on has also been exercised privately against the firmware's own add-on server. `test_joined.py` exercises real loopback HTTP and mutual TLS with synthetic inference and authority. `requirements_test.txt` lists direct bridge and fixture pins, not a verified transitive lock. The inherited `tests/` and workflows belong to upstream. Do not enable those workflows. The [overlay rehearsal](guard/README.md) is a separate opt-in check.
+
+The native gate is separate: use `python -IB checks/native_audio.py` in an isolated, already provisioned, trusted replica of Core 2026.12.3. It does not install packages or launch Home Assistant. Missing packages, a mismatched version or incompatible native interfaces block qualification. A passing silence probe is not a test of recognition accuracy or a physical speaker.
+
+<details>
+<summary>Historical upstream 0.9.0 documentation — not instructions for this branch</summary>
+
+**Do not follow the archived setup below.** In particular, do not give Home Assistant a gateway key, change network bindings or enable debug logging.
+
+## Hermes Agent Conversation for Home Assistant
 
 This integration lets you talk to your own [Hermes Agent](https://github.com/NousResearch/hermes-agent)
 through the voice devices in your house.
@@ -276,3 +325,5 @@ The tests need Python 3.14.
 ## License
 
 [MIT](LICENSE)
+
+</details>

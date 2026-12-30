@@ -1,4 +1,4 @@
 {
-  "name": "Hermes Agent Conversation",
-  "homeassistant": "2025.8.0"
+  "name": "Hermes Private Turns (experimental)",
+  "homeassistant": "2026.12.3"
 }
