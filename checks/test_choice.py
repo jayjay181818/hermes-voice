@@ -91,6 +91,24 @@ class Choice(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             load(self.root)
 
+    def test_owner_limits_are_checked_together_and_kept(self):
+        from voice_bridge.choice import change, load, numbers
+        from voice_bridge import choice
+        self.assertEqual(numbers(self.cfg), {'window_minutes': 30, 'window_longest_minutes': 720, 'live_daily_minutes': 30})
+        with patch.object(choice, '_owner_terminal'):
+            change(self.root, window_minutes=60, window_longest_minutes=120)
+            self.assertEqual(load(self.root), dict(self.cfg, mode='gpt-live-1.2', window_minutes=60, window_longest_minutes=120))
+            kept = self.path.read_bytes()
+            for bad in ({'window_minutes': 121}, {'window_longest_minutes': 59}, {'window_longest_minutes': 721},
+                        {'window_minutes': 0}, {'window_minutes': '60'}, {'window_minutes': True}, {'live_daily_minutes': 241},
+                        {'live_daily_minutes': 0}, {'scope': 1}, {}):
+                with self.subTest(bad), self.assertRaises(ValueError):
+                    change(self.root, **bad)
+            self.assertEqual(self.path.read_bytes(), kept)
+        self.path.write_text(json.dumps(dict(self.cfg, window_minutes=700, window_longest_minutes=60)))
+        with self.assertRaises(ValueError):
+            load(self.root)
+
     def test_no_switch_while_busy_or_from_non_owner(self):
         from voice_bridge import choice
         old = self.path.read_bytes()

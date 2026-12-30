@@ -53,6 +53,10 @@ class Unpublishable(ValueError):
     """A guarded, completed text reply failed only the local delivery policy."""
 
 
+class TooLong(Unpublishable):
+    """Only its length is in the way."""
+
+
 def valid_utterance(value):
     # Mirror guard._utterance before owner review and before booking work.
     # The gateway independently validates the submitted bytes.
@@ -84,7 +88,7 @@ class Gateway:
                     and flags.get('responses_api') is True
                     and flags.get('voice_guard_v1') is True)
 
-    async def ask(self, name, nonce, text):
+    async def ask(self, name, nonce, text, limit=600):
         if (not re.fullmatch('voice-[a-f0-9]{48}', name)
                 or not re.fullmatch('[a-f0-9]{32}', nonce)
                 or not valid_utterance(text)):
@@ -100,10 +104,10 @@ class Gateway:
             payload = await response.json()
         if payload.get('object') != 'response':
             raise ValueError('not a guarded response')
-        return answer(payload)
+        return answer(payload, limit)
 
 
-def answer(payload):
+def answer(payload, limit=600):
     if payload.get('status') != 'completed' or payload.get('error'):
         raise ValueError('unfinished turn')
     items = payload.get('output', [])
@@ -118,9 +122,10 @@ def answer(payload):
     raw = parts[0].get('text')
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError('missing answer')
-    if len(raw)>2048 or re.search(r'(?i)media:|data:|\x00', raw):
+    if re.search(r'(?i)media:|data:|\x00', raw):
         raise Unpublishable('not speakable')
-    text = _speakable(raw)
-    if not text or len(text)>600:
+    if len(raw)>4096 or len(text := _speakable(raw))>limit:
+        raise TooLong('too long')
+    if not text:
         raise Unpublishable('not speakable')
     return text

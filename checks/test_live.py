@@ -13,13 +13,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import aiohttp
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from voice_bridge import live, server, talk
+from voice_bridge import __version__, live, server, talk
 from voice_bridge.choice import live_start
 from voice_bridge.consent import Consent, Window
-from voice_bridge.gateway import private
+from voice_bridge.gateway import TooLong, answer, private
 from voice_bridge.pair import home_address, issue, speaker_settings
 from voice_bridge.state import Sessions
-from voice_bridge.turn import Busy, Turns, Unspeakable
+from voice_bridge.turn import Busy, Overlong, Turns, Unspeakable
 
 SCOPE = ('fixture', 'speaker', 'live')
 LOUD = struct.pack('<h', 4000) * 1600   # 100 ms at 16 kHz
@@ -77,8 +77,25 @@ class WindowTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Tools stay blocked', offer['terms'])
         self.assertEqual(offer['purpose'], 'speaker-window-v1')
 
+    async def test_the_owners_lengths(self):
+        self.consent.window = self.window = Window(lambda: self.now, lambda: self.steady, usual=600, longest=1200)
+        self.assertEqual(json.loads(await self.talk(b'window\n'))['seconds'], 600)
+        self.assertEqual(await self.talk(b'window 1201\n'), b'longest 1200\n')
+        self.assertFalse(self.window.active)
+        self.assertEqual(await self.talk(b'window 1200\n', self.owner.sign), b'open\n')
+        self.now += 1199
+        self.assertTrue(self.window.active)
+        self.now += 1
+        self.assertFalse(self.window.active)
+        for usual, longest in ((30, 1200), (1201, 1200), (600, 43201), (True, 1200), (600.0, 1200)):
+            with self.subTest((usual, longest)), self.assertRaises(ValueError):
+                Window(usual=usual, longest=longest)
+
     async def test_length_is_bounded(self):
-        for bad in (b'window 59\n', b'window 43201\n', b'window -60\n', b'window 1e4\n', b'open\n', b'\n'):
+        for asked in (b'window 59\n', b'window 43201\n'):
+            self.assertEqual(await self.talk(asked), b'longest 43200\n')
+            self.assertFalse(self.window.active)
+        for bad in (b'window -60\n', b'window 100000\n', b'window  60\n', b'window 1e4\n', b'open\n', b'\n'):
             self.assertEqual(await self.talk(bad), b'', bad)
 
     async def test_no_window_while_a_review_waits(self):
@@ -98,11 +115,14 @@ class WindowTest(unittest.IsolatedAsyncioTestCase):
 
         def person(right):
             return lambda prompt: prompt.split('Type ')[1].split(' to sign')[0] if right else 'no'
-        for scope, right, seconds, want in (('room', False, 600, False), ('elsewhere', True, 600, False), ('room', True, 600, True)):
+        for scope, right, seconds, want in (('room', False, 600, False), ('elsewhere', True, 600, False),
+                                            ('room', True, 43201, False), ('room', True, None, True)):
             with patch('builtins.input', person(right)), patch('builtins.print', lambda *a: shown.append(' '.join(map(str, a)))):
                 await asyncio.to_thread(tool.window, self.sock, self.owner, scope, seconds)
             self.assertIs(self.window.active, want, (scope, right))
         self.assertIn('go to OpenAI', ' '.join(shown))
+        self.assertIn('for 30 minutes', ' '.join(shown))
+        self.assertIn('longest your settings allow is 720', ' '.join(shown))
         self.assertEqual(shown[-1], 'Voice window open.')
         with patch('builtins.print', lambda *a: shown.append(a[0])):
             await asyncio.to_thread(tool.close_window, self.sock)
@@ -239,6 +259,19 @@ class SessionAgreement(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(confirmed)
                 self.connect.assert_awaited_once()
 
+    async def test_a_line_that_will_not_close_is_dropped(self):
+        ws = FakeSocket()
+        s = self.session(ws)
+        await s.open()
+
+        async def never():
+            await asyncio.sleep(60)
+        ws.close = never
+        real = asyncio.timeout
+        with patch.object(live.asyncio, 'timeout', lambda t: real(t / 30)):
+            seconds, confirmed = await asyncio.wait_for(s.close(), 1)
+        self.assertIsNone(s._stack)
+
     async def test_the_line_is_let_go_when_the_final_bill_never_comes(self):
         ws = FakeSocket()
         s = self.session(ws)
@@ -342,14 +375,45 @@ class Release(unittest.IsolatedAsyncioTestCase):
     async def test_ordinary_answer(self):
         self.assertEqual(await self.turns.converse('a' * 32, 'Capital of Peru?'), 'Lima.')
 
+    async def test_hermes_is_told_it_is_spoken_and_may_say_more(self):
+        await self.turns.converse('a' * 32, 'Capital of Peru?')
+        call = self.gate.ask.await_args
+        self.assertTrue(call.args[2].startswith('Capital of Peru? (Asked by voice.'))
+        self.assertEqual(call.kwargs, {'limit': 1200})
+
+    async def test_too_long_is_not_called_private(self):
+        def reply(n):
+            return {'status': 'completed', 'output': [{'type': 'message', 'role': 'assistant', 'content': [
+                {'type': 'output_text', 'text': 'a' * n}]}]}
+        self.assertEqual(len(answer(reply(600))), 600)
+        self.assertEqual(len(answer(reply(1200), 1200)), 1200)
+        for n, limit in ((601, 600), (1201, 1200), (9000, 1200)):
+            with self.assertRaises(TooLong):
+                answer(reply(n), limit)
+        self.gate.ask.side_effect = TooLong
+        with self.assertRaises(Overlong):
+            await self.turns.converse('a' * 32, 'Tell me everything.')
+        self.assertFalse(self.store.outstanding())
+
+    async def test_a_window_that_ends_while_hermes_is_checked_submits_nothing(self):
+        async def ready():
+            self.window.close()
+            return True
+        self.gate.ready = ready
+        with self.assertRaises(PermissionError):
+            await self.turns.converse('a' * 32, 'Hello?')
+        self.gate.ask.assert_not_awaited()
+        self.assertFalse(self.store.outstanding())
+
     async def test_nothing_without_a_window_and_nothing_after_it_ends(self):
         self.window.close()
         with self.assertRaises(PermissionError):
             await self.turns.converse('a' * 32, 'Hello?')
         self.gate.ask.assert_not_awaited()
+        self.gate.ready.assert_not_awaited()
         self.window.open(600)
 
-        async def slow(*_):
+        async def slow(*_, **__):
             self.window.close()
             return 'Late.'
         self.gate.ask = slow
@@ -372,7 +436,7 @@ class Release(unittest.IsolatedAsyncioTestCase):
     async def test_one_at_a_time_and_never_twice(self):
         hold = asyncio.Event()
 
-        async def slow(*_):
+        async def slow(*_, **__):
             await hold.wait()
             return 'Done.'
         self.gate.ask = AsyncMock(side_effect=slow)
@@ -479,8 +543,9 @@ class Conversations(unittest.IsolatedAsyncioTestCase):
         self.paid[-1].sink({'type': 'session.input_transcript.delta', 'delta': text, 'start_ms': start,
                             'end_ms': end if end is not None else start + 300})
 
-    def delegate(self, number='item'):
-        self.paid[-1].sink({'type': 'session.delegation.created', 'delegation': {'id': number, 'target': 'client'}})
+    def delegate(self, number='item', at=60000):
+        self.paid[-1].sink({'type': 'session.delegation.created', 'offset_ms': at,
+                            'delegation': {'id': number, 'target': 'client'}})
 
     async def until(self, what, seconds=5.0):
         async with asyncio.timeout(seconds):
@@ -700,6 +765,28 @@ class Conversations(unittest.IsolatedAsyncioTestCase):
         self.site.device('talk.ended', {'turn': 1, 'reason': 'stopped'})
         await asyncio.wait_for(job, 1)
 
+    async def test_a_question_is_heard_in_a_noisy_room(self):
+        job = self.wake()
+        await self.until(lambda: self.paid and self.paid[-1].heard)
+
+        async def television():
+            while True:
+                self.speak()
+                await asyncio.sleep(.05)
+        noise = asyncio.create_task(television())
+        self.words('Capital of Peru?', 5000, 6000)
+        self.delegate(at=6800)
+        await self.until(lambda: self.paid[-1].said)
+        self.assertEqual(self.asked, ['Capital of Peru?'])
+        self.words('Thanks.', 9000, 9400)   # and still not older words for a newer question
+        self.delegate(at=14000)
+        await self.until(lambda: len(self.paid[-1].said) == 2)
+        self.assertEqual(self.asked, ['Capital of Peru?'])
+        self.assertIn('did not catch', self.paid[-1].said[1][1])
+        noise.cancel()
+        self.site.device('talk.ended', {'turn': 1, 'reason': 'stopped'})
+        await asyncio.wait_for(job, 1)
+
     async def test_words_that_never_come_are_asked_for_again(self):
         job = self.wake()
         await self.until(lambda: self.paid and self.paid[-1].heard)
@@ -793,8 +880,8 @@ class Settings(unittest.IsolatedAsyncioTestCase):
 
     async def test_public_wildcard_and_incomplete_settings_start_nothing(self):
         for change in ({'live_listen': '0.0.0.0'}, {'live_listen': '8.8.8.8'}, {'live_listen': '127.0.0.1'},
-                       {'live_peer': '192.168.7.2'}, {'live_port': 80}, {'live_port': True}, {'live_daily_minutes': 241},
-                       {'live_daily_minutes': 0}, {'hourly_limit': '12'}, {'hourly_limit': True}, {'hourly_limit': 0}, {'hourly_limit': -1}, {'live_client_sha256': 'A' * 64}, {'scope': ['a']}, {'live_peer': None}):
+                       {'live_peer': '192.168.7.2'}, {'live_port': 80}, {'live_port': True}, 
+                       {'hourly_limit': '12'}, {'hourly_limit': True}, {'hourly_limit': 0}, {'hourly_limit': -1}, {'live_client_sha256': 'A' * 64}, {'scope': ['a']}, {'live_peer': None}):
             cfg = {**self.cfg, **change}
             if change == {'live_peer': None}:
                 del cfg['live_peer']
@@ -815,6 +902,13 @@ class Settings(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(s), {'relay', 'trust', 'identity'})
         self.assertTrue(all(len(v) <= 1024 for v in s.values()))
         self.assertNotIn((self.root / 'pair/host/server.key').read_text().splitlines()[1], json.dumps(s))
+
+    def test_every_part_has_the_same_version(self):
+        root = Path(__file__).resolve().parents[1]
+        parts = [json.loads((root / p).read_text())['version']
+                 for p in ('addon/addon.json', 'custom_components/hermes_conversation/manifest.json')]
+        self.assertEqual(set(parts), {__version__})
+        self.assertIn(f'## [{__version__}]', (root / 'CHANGELOG.md').read_text())
 
     def test_live_offer(self):
         s = live_start({'style': 'Brief.'})['session']

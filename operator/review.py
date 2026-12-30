@@ -29,12 +29,15 @@ def main():
     key = ser.load_ssh_private_key(Path(identity).read_bytes(),getpass.getpass('Signing key passphrase: ').encode())
     if not isinstance(key, Ed25519PrivateKey):
         raise SystemExit('dedicated Ed25519 identity required')
-    print("Return checks for a request. 'window 2h' (or 30m) opens live voice, 'close' ends it. Ctrl-C exits.")
+    print("Return checks for a request. 'window' opens live voice for its usual time, 'window 2h' or 'window 45m' "
+          "for another, 'close' ends it. Ctrl-C exits.")
     while True:
         word = input('> ').strip()
         length = re.fullmatch(r'window ([1-9][0-9]{0,2})([mh])', word)
         if length:
             window(sock, key, scope, int(length[1])*{'m':60,'h':3600}[length[2]])
+        elif word == 'window':
+            window(sock, key, scope)
         elif word == 'close':
             close_window(sock)
         elif not word:
@@ -67,25 +70,31 @@ def close_window(sock):
     print('Voice window closed.' if done else 'NOT confirmed closed. Mute the speaker, then check the relay.')
 
 
-def window(sock, key, scope, seconds):
+def window(sock, key, scope, seconds=None):
     """Sign one time-limited window. The exact terms shown are the bytes signed."""
     def answer(wire):
+        longest = re.fullmatch(rb'longest ([1-9][0-9]{1,4})\n', wire)
+        if longest:
+            print('Not opened. The longest your settings allow is', int(longest[1])//60, 'minutes.')
+            return None
         item = json.loads(wire or b'{}')
         if (set(item) != {'purpose','scope','seconds','terms','nonce','expires'}
                 or wire != (json.dumps(item, sort_keys=True, ensure_ascii=True)+'\n').encode('ascii')
-                or item['purpose'] != 'speaker-window-v1' or item['scope'] != scope or item['seconds'] != seconds
+                or item['purpose'] != 'speaker-window-v1' or item['scope'] != scope
+                or type(item['seconds']) is not int or not 60 <= item['seconds'] <= 43200
+                or seconds not in (None, item['seconds'])
                 or not isinstance(item['terms'], str) or not re.fullmatch('[a-f0-9]{48}', item['nonce'])
                 or not 0 < item['expires']-time.time() <= 61):
             print('No valid offer (a request may be waiting for review). Nothing signed.')
             return None
-        print('Open live voice for', seconds//60, 'minutes on', ascii(scope), '\n', ascii(item['terms']))
+        print('Open live voice for', item['seconds']//60, 'minutes on', ascii(scope), '\n', ascii(item['terms']))
         expected = 'OPEN '+item['nonce'][-6:]
         if input('Type '+expected+' to sign: ') != expected or time.time() >= item['expires']:
             print('Not signed.')
             return None
         return base64.b64encode(key.sign(wire))+b'\n'
     try:
-        result = exchange(sock, f'window {seconds}\n'.encode(), answer)
+        result = exchange(sock, b'window\n' if seconds is None else b'window %d\n' % seconds, answer)
     except (OSError, ValueError, TypeError):
         result = b''
     if result is not None:

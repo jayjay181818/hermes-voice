@@ -21,10 +21,13 @@ class Window:
     It never permits a tool. A restart, its end, or 'close' leaves it shut. Wall and
     monotonic time both have to agree: one of them can stop while the host sleeps.
     """
-    LONGEST = 12 * 3600
+    LONGEST = 12 * 3600  # whatever the settings say
 
-    def __init__(self, clock=time.time, steady=time.monotonic):
+    def __init__(self, clock=time.time, steady=time.monotonic, *, usual=1800, longest=LONGEST):
+        if type(usual) is not int or type(longest) is not int or not 60 <= usual <= longest <= self.LONGEST:
+            raise ValueError('window settings')
         self.clock, self.steady = clock, steady
+        self.usual, self.longest = usual, longest
         self.until = None
 
     @property
@@ -34,7 +37,7 @@ class Window:
         return self.until is not None
 
     def open(self, seconds):
-        if type(seconds) is not int or not 60 <= seconds <= self.LONGEST:
+        if type(seconds) is not int or not 60 <= seconds <= self.longest:
             raise ValueError('window length')
         self.until = (self.clock() + seconds, self.steady() + seconds)
 
@@ -108,10 +111,15 @@ class Consent:
             writer.write(b'closed\n')
             await writer.drain()
             return
-        ask = re.fullmatch(rb'window ([1-9][0-9]{1,4})\n', line)
-        if not ask or not 60 <= int(ask[1]) <= Window.LONGEST:
+        ask = re.fullmatch(rb'window(?: ([1-9][0-9]{1,4}))?\n', line)
+        if not ask:
             return
-        envelope = {'purpose': 'speaker-window-v1', 'scope': self.scope, 'seconds': int(ask[1]),
+        seconds = int(ask[1] or self.window.usual)
+        if not 60 <= seconds <= self.window.longest:
+            writer.write(b'longest %d\n' % self.window.longest)
+            await writer.drain()
+            return
+        envelope = {'purpose': 'speaker-window-v1', 'scope': self.scope, 'seconds': seconds,
                     'terms': TERMS, 'nonce': secrets.token_hex(24), 'expires': time.time()+self.seconds}
         wire = (json.dumps(envelope, sort_keys=True, ensure_ascii=True)+'\n').encode('ascii')
         writer.write(wire)

@@ -128,7 +128,11 @@ class LiveSession:
             self._reader.cancel()
             await asyncio.gather(self._reader, return_exceptions=True)
         if self.ws is not None:
-            await self.ws.close()
+            try:
+                async with asyncio.timeout(3):  # over all of it; cancelled, aiohttp drops the connection
+                    await self.ws.close()
+            except Exception:
+                pass
         if self.opened and self._ready.done() and not self._ready.cancelled():
             self._ready.exception()  # seen: open() may have been cancelled before it could be
         if self._stack is not None:

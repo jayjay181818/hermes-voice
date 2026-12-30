@@ -17,14 +17,37 @@
 
 The [speaker add-on](addon/README.md) carries sound between a TECHO5 speaker and the relay over mutual TLS. It holds no provider or agent credential. The relay decides everything else.
 
-* **Shut by default.** Without an open window the speaker says it is not ready and takes no turn. If a window ends during a conversation, that conversation ends within a fraction of a second. The owner signs a window of up to 12 hours with `operator/review.py`; a restart, its end, or `close` shuts it. Its terms say what that means: anyone near the speaker can talk to personal Hermes, and can hear what it remembers. **A wake word is not authentication.**
+* **Shut by default.** Without an open window the speaker says it is not ready and takes no turn. If a window ends during a conversation, that conversation ends within a fraction of a second. The owner signs one with `operator/review.py`: `window` for the usual time, `window 2h` for another. A restart, its end, or `close` shuts it. Its terms say what that means: anyone near the speaker can talk to personal Hermes, and can hear what it remembers. **A wake word is not authentication.**
 * **No tools.** The [guard](guard/README.md) denies every tool in the voice lane, window or not.
 * **Release comes before the voice model.** Hermes' answer reaches GPT-Live only after its checks. Text with an obvious private detail is withheld: long numbers, phone numbers, email and web addresses, postcodes, street addresses in the usual form, passwords and codes that are named as such. It will miss others, and it does not judge what is personal.
 * **GPT-Live may paraphrase, and may answer small talk itself.** It is instructed to delegate everything of substance and to keep names and numbers. That is an instruction, not a guarantee. Use Mini when exact wording matters.
 * **Talking over it** silences what was queued at once. GPT-Live has no marker for where an answer ends, so if it keeps sending the old sentence, some of that can still be heard once both it and the person have paused, or after 2.5 seconds.
-* **Paid time.** A session opens only once somebody speaks, and closes after 15 quiet seconds, on stop, mute, goodbye, any fault, a 45-second wait for Hermes, or five minutes. `live_daily_minutes` (30) and `hourly_limit` (12 sessions) are booked before a session opens. The final figure is the provider's when it arrives, and otherwise labelled an estimate. There is no automatic reconnection.
+* **Paid time.** A session opens only once somebody speaks, and closes after 15 quiet seconds, on stop, mute, goodbye, any fault, a 45-second wait for Hermes, or five minutes. The daily minutes and `hourly_limit` (12 sessions) are booked before a session opens. The final figure is the provider's when it arrives, and otherwise labelled an estimate. There is no automatic reconnection.
 * **An hour of context.** Hermes keeps the conversation for a rolling hour with no paid session open. Goodbye retires it.
 * If Hermes' outcome is unknown after a timeout, the voice stays off until the owner resolves it with `voice_bridge.recovery`. It is never asked twice.
+
+### Settings
+
+With the bridge stopped, in the owner's own terminal. Without an option it shows the current values.
+
+```sh
+python -B -m voice_bridge.choice STATE --window-minutes 30 --window-longest-minutes 720 --live-daily-minutes 30
+```
+
+| Setting | Allowed | Usual |
+|---|---|---|
+| `window_minutes`: how long `window` opens | 1 to the longest | 30 |
+| `window_longest_minutes`: the most a signature can open | 1 to 720 | 720 |
+| `live_daily_minutes`: paid voice in any 24 hours | 1 to 240 | 30 |
+
+### Wake word
+
+The wake word belongs to the speaker, so changing it needs no change here:
+
+1. On the speaker's setup page choose the **Wake word**. To use one of your own, first add its `.json` and `.tflite` under **Voice**, **Wake words of your own** ([TECHO5 guide](https://github.com/HuskerMinion/techo5/blob/dot-v1.0.119/docs/setup.md#a-wake-word-of-your-own)).
+2. On this add-on's card, tick that wake word under **Wake words it answers**. The tick belongs to the slot, so a word chosen later in the same slot is answered too.
+
+Ready-made models exist for many phrases, "Hey Hermes" among them, in [Tater Wake Words](https://github.com/TaterTotterson/Tater-Wake-Words) (MIT). That one loads in the speaker's engine and heard 84 of 84 clear tries in a test with 28 synthetic English voices. It can also wake to similar phrases ("hey thermos", "hey hermit"). Real rooms will differ: set the threshold on the speaker.
 
 ## Buffered turns
 

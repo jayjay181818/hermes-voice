@@ -1,7 +1,7 @@
 """Serial satellite lifecycle. Only the bridge chooses a conversation identity."""
 import asyncio
 import re
-from .gateway import Unpublishable, private, spoken_text, valid_utterance
+from .gateway import TooLong, Unpublishable, private, spoken_text, valid_utterance
 from .speech import validate_script
 from .state import control
 
@@ -12,6 +12,14 @@ class Busy(ValueError):
 
 class Unspeakable(ValueError):
     """Hermes answered, but the answer is not one to say aloud."""
+
+
+class Overlong(Unspeakable):
+    """Fine to say, but too long to listen to."""
+
+
+SPOKEN = ' (Asked by voice. The answer is spoken aloud: a few short sentences, no lists, links or formatting.)'
+SPOKEN_LIMIT = 1200
 
 
 class Turns:
@@ -48,12 +56,14 @@ class Turns:
         if task.cancelled() or task.exception() is not None:
             self.uncertain = True
 
-    async def _submit(self, name, turn, text):
+    async def _submit(self, name, turn, text, **limit):
         if self.current != turn:
             return None  # superseded before dispatch; no ambiguous submission
         self.store.track(turn)
         try:
-            reply = await self.gateway.ask(name, turn, text)
+            reply = await self.gateway.ask(name, turn, text, **limit)
+        except TooLong:
+            reply = TooLong
         except Unpublishable:
             # Only a positive completion can reach this exception. Never
             # confuse a local refusal to speak with an unknown remote run.
@@ -61,18 +71,23 @@ class Turns:
         self.store.settle(turn)
         return reply
 
-    async def _exchange(self, turn, text, scope):
+    async def _exchange(self, turn, text, scope, live=False):
         """Submit once. A cancelled caller leaves the run tracked until it settles."""
         # Approval can take tens of seconds. Do not advance the idle
         # window or submit a request against an obsolete capability.
         ready = await self.gateway.ready()
         if ready is not True or turn != self.current or self.uncertain:
             raise PermissionError('guard unavailable')
+        if live and not self.window.active:
+            raise PermissionError('voice window ended')
         name = self.store.begin(scope, turn)
-        job = asyncio.create_task(self._submit(name,turn,text))
+        job = asyncio.create_task(self._submit(name,turn,text+SPOKEN,limit=SPOKEN_LIMIT) if live
+                                  else self._submit(name,turn,text))
         self.jobs.add(job)
         job.add_done_callback(self._done)
         reply = await asyncio.shield(job)
+        if reply is TooLong:
+            raise Overlong('too long')
         if reply is None:
             raise Unspeakable('reply withheld')
         if turn != self.current or self.store.peek(scope) != name:
@@ -85,7 +100,8 @@ class Turns:
         The text returned may go to the voice model, so every check on it is done
         here. Nothing of an answer that fails one is passed on. Never asks for tools.
         """
-        if not re.fullmatch('[a-f0-9]{32}', turn) or not valid_utterance(text) or control(text):
+        if (not re.fullmatch('[a-f0-9]{32}', turn) or not valid_utterance(text)
+                or not valid_utterance(text+SPOKEN) or control(text)):
             raise ValueError('invalid input')
         if self.window is None or not self.window.active:
             raise PermissionError('no voice window')
@@ -95,7 +111,7 @@ class Turns:
         self.current = turn
         try:
             async with asyncio.timeout(155):
-                _, reply = await self._exchange(turn, text, self.scope)
+                _, reply = await self._exchange(turn, text, self.scope, live=True)
             if not self.window.active:
                 raise PermissionError('voice window ended')
             reply = spoken_text(reply)

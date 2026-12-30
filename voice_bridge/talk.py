@@ -17,7 +17,7 @@ import time
 from .gateway import valid_utterance
 from .live import RATE, LiveSession, USD_PER_SECOND
 from .state import control
-from .turn import Busy, Unspeakable
+from .turn import Busy, Overlong, Unspeakable
 
 FRAME = 640  # 20 ms of the room
 PLAYING, NEAR_KNOWN, NEAR = 1, 4, 8
@@ -229,11 +229,13 @@ class Conversation:
     WAIT = 45     # the longest a paid session waits for one Hermes answer
     SETTLE = .4   # after a delegation, for the last words of the request to be transcribed
     BREATH = 700  # ms of silence that end an utterance; 'goodbye' has to be one of its own
+    BESIDE = 1500 # ms from the end of a request to the delegation that belongs to it
     APART = 3000  # ms of silence that part one request from what was said before it
     TALKED_OVER = 10  # frames of a person over the speaker
 
     SORRY = {'busy': 'Say only that Hermes is still finishing the last request, and to ask again in a minute.',
              'private': 'Say only that this answer is better read on a screen, in Hermes.',
+             'long': 'Say only that the answer is too long to say aloud, and to ask for a shorter one.',
              'failed': 'Say only that Hermes could not answer that just now.',
              'slow': 'Say only that this is taking longer, so you will stop here, and to ask again in a few minutes.',
              'again': 'Say only that you did not catch that, and ask for it again.'}
@@ -325,7 +327,7 @@ class Conversation:
             _require(event['delegation']['target'] == 'client')
             number = event['delegation']['id']
             _require(isinstance(number, str) and 0 < len(number) <= 256 and self.wanted.qsize() < 4)
-            self.wanted.put_nowait((number, time.monotonic()))
+            self.wanted.put_nowait((number, time.monotonic(), _uint(event['offset_ms'])))
 
     async def run(self):
         reason, failed = 'fault', True
@@ -467,30 +469,36 @@ class Conversation:
                 break
             parts.insert(0, one)
         self.said = []
-        return ' '.join(' '.join(p[0] for p in parts).split())[-2000:]
+        return ' '.join(' '.join(p[0] for p in parts).split())[-1800:]
 
-    async def _request(self, asked):
+    async def _request(self, asked, offset):
         """The words of a delegation, which carries none. Its transcript can trail it.
 
         Words are of something earlier if a person was heard here after them, or if the voice had
         already begun to answer them well before it asked. (Just before is only its 'let me see'.)
         They are not sent in the new request's place: better to ask again than to ask the wrong thing.
+        In a noisy room somebody always seems to be heard. Then the provider's own timeline decides:
+        words that ended just before it asked are the request, once no more of them come.
         """
         def current(slack=0.0):
             answered = self.reply_at > self.word_at and asked - self.reply_at > 2.5
             return bool(self.said) and not answered and self.word_at >= self.voice_at - slack
+
+        def beside():
+            return bool(self.said) and self.reply_at <= self.word_at and offset - self.said[-1][2] <= self.BESIDE
         for _ in range(30):
-            if current() and time.monotonic() - self.word_at >= self.SETTLE:
+            still = time.monotonic() - self.word_at
+            if (current() and still >= self.SETTLE) or (beside() and still >= 3 * self.SETTLE):
                 return self._taken()
             await asyncio.sleep(.1)
         return self._taken() if current(.7) else ''
 
     async def _think(self, session):
         while True:
-            number, asked = await self.wanted.get()
+            number, asked, offset = await self.wanted.get()
             self.busy_since = time.monotonic()
             await self.link.ask('talk.state', {'turn': self.turn, 'state': 'thinking'})
-            text = await self._request(asked)
+            text = await self._request(asked, offset)
             if self._obey(control(text)):
                 return
             try:
@@ -500,6 +508,8 @@ class Conversation:
                     reply = await self.site.turns.converse(secrets.token_hex(16), text)
             except Busy:
                 reply = self.SORRY['busy']
+            except Overlong:
+                reply = self.SORRY['long']
             except Unspeakable:
                 reply = self.SORRY['private']
             except Exception:

@@ -15,7 +15,7 @@ from pathlib import Path
 import aiohttp
 from aiohttp import web
 from cryptography.hazmat.primitives.serialization import load_ssh_public_key
-from .choice import _SPEAKER, live_start, load, resolve
+from .choice import _SPEAKER, live_start, load, numbers, resolve
 from .consent import Consent, Window
 from .gateway import Gateway
 from .live import LiveSession
@@ -228,12 +228,11 @@ async def run_live(root, cfg, dotenv_values):
     """The speaker's own link instead of HA's. Shut until the owner signs a window open."""
     if not _SPEAKER <= cfg.keys():
         raise SystemExit('speaker settings missing; no fallback')
-    minutes, port = cfg.get('live_daily_minutes', 30), cfg['live_port']
+    limits, port = numbers(cfg), cfg['live_port']
     if (not all(isinstance(cfg[k], str) and home_address(cfg[k]) for k in ('live_listen', 'live_peer'))
             or cfg['live_listen'] == cfg['live_peer'] or type(port) is not int or not 1024 <= port <= 65535
-            or type(minutes) is not int or not 1 <= minutes <= 240
             or type(hourly := cfg.get('hourly_limit', 12)) is not int or not 1 <= hourly <= 60):
-        raise SystemExit('private home address, port, daily minutes and hourly limit required')
+        raise SystemExit('private home address, port and hourly limit required')
     scope = tuple(cfg['scope'])
     if len(scope) != 3 or not all(isinstance(s,str) and s for s in scope):
         raise SystemExit('invalid scope')
@@ -243,7 +242,7 @@ async def run_live(root, cfg, dotenv_values):
     with service_state(root, cfg.get('idle_seconds',3600)) as db:
         tls = server_tls(root)
         keys = dotenv_values(Path.home()/'.hermes'/'.env',interpolate=False)
-        window = Window()
+        window = Window(usual=limits['window_minutes']*60, longest=limits['window_longest_minutes']*60)
         consent = Consent(load_ssh_public_key((root/'owner.pub').read_bytes()),
                           json.dumps(scope,separators=(',',':')), window=window)
         async with private_client() as http:
@@ -255,7 +254,7 @@ async def run_live(root, cfg, dotenv_values):
             LiveSession(http,key,start,None)  # refuses a malformed key now, not at the first question
             site = Site(turns,window,peer=cfg['live_peer'],fingerprint=cfg['live_client_sha256'],
                         session=lambda sink: LiveSession(http,key,start,sink),
-                        per_hour=hourly,per_day=minutes*60)
+                        per_hour=hourly,per_day=limits['live_daily_minutes']*60)
 
             async def start_site():
                 await site.start(cfg['live_listen'],port,tls)

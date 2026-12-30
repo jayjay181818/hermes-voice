@@ -1,4 +1,4 @@
-"""Owner-only engine selection for one satellite. No network or profile changes."""
+"""Owner-only settings for one satellite: engine, voice window and daily limit. No network or profile changes."""
 import argparse
 import json
 import os
@@ -9,9 +9,11 @@ from .recovery import _owner_terminal, check_socket, instance, private_directory
 from .speech import DEFAULT_VOICE, LIVE, TTS
 
 
+# Owner's numbers for live voice, in minutes: (lowest, highest, usual).
+_NUMBERS = {'window_minutes': (1, 720, 30), 'window_longest_minutes': (1, 720, 720), 'live_daily_minutes': (1, 240, 30)}
 _TURNS = frozenset({'scope', 'listen', 'peer', 'port', 'client_sha256'})
 _SPEAKER = frozenset({'scope', 'live_listen', 'live_peer', 'live_port', 'live_client_sha256'})
-_FIELDS = _TURNS | _SPEAKER | {'mode', 'hourly_limit', 'idle_seconds', 'style', 'live_daily_minutes'}
+_FIELDS = _TURNS | _SPEAKER | {'mode', 'hourly_limit', 'idle_seconds', 'style'} | set(_NUMBERS)
 _POLICY = (
     'You are the voice of Hermes, the owner\'s own assistant, on a speaker in a room at home. Hermes does '
     'the thinking. Delegate every question and request to Hermes: facts, advice, opinions, plans, and '
@@ -31,6 +33,18 @@ def resolve(cfg):
     if mode not in (LIVE, TTS):
         raise ValueError('unsupported voice engine')
     return mode
+
+
+def numbers(cfg):
+    """The owner's live voice limits, checked together."""
+    found = {}
+    for name, (low, high, usual) in _NUMBERS.items():
+        value = found[name] = cfg.get(name, usual)
+        if type(value) is not int or not low <= value <= high:
+            raise ValueError(f'{name} is {low} to {high}')
+    if found['window_minutes'] > found['window_longest_minutes']:
+        raise ValueError('the usual window is longer than the longest')
+    return found
 
 
 def live_start(cfg):
@@ -69,21 +83,23 @@ def load(root):
         raise ValueError('oversized settings')
     cfg = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique)
     resolve(cfg)
+    numbers(cfg)
     return cfg
 
 
-def change(root, model):
-    if model not in (LIVE, TTS):
-        raise ValueError('unsupported voice engine')
+def change(root, model=None, **limits):
+    if model not in (None, LIVE, TTS) or limits.keys() - _NUMBERS.keys() or (model is None and not limits):
+        raise ValueError('unsupported setting')
     _owner_terminal()
     with instance(root) as directory:
         check_socket(root)
         path = root / 'config.json'
         original = state_file(path)
         prior = load(root)
-        if not (_SPEAKER if model == LIVE else _TURNS) <= prior.keys():
+        updated = dict(prior, mode=model or resolve(prior), **limits)
+        if not (_SPEAKER if resolve(updated) == LIVE else _TURNS) <= prior.keys():
             raise ValueError('not a paired bridge configuration')
-        updated = dict(prior, mode=model)
+        numbers(updated)
         raw = (json.dumps(updated, ensure_ascii=True, allow_nan=False, indent=2) + '\n').encode()
         if len(raw) > 16384:
             raise ValueError('oversized settings')
@@ -108,15 +124,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path, help='private bridge state directory')
     parser.add_argument('--set', dest='model', choices=(LIVE, TTS), help='requires a stopped bridge')
+    for name, (low, high, usual) in _NUMBERS.items():
+        parser.add_argument('--' + name.replace('_', '-'), dest=name, type=int, metavar='N',
+                            help=f'{low} to {high}, usually {usual}; requires a stopped bridge')
     args = parser.parse_args()
+    limits = {name: getattr(args, name) for name in _NUMBERS if getattr(args, name) is not None}
     try:
-        if args.model is not None:
-            change(args.directory, args.model)
-        selected = resolve(load(args.directory))
+        if args.model is not None or limits:
+            change(args.directory, args.model, **limits)
+        cfg = load(args.directory)
+        selected, limits = resolve(cfg), numbers(cfg)
     except (OSError, ValueError, RecursionError):
         raise SystemExit('Check the private owner terminal, stopped bridge and settings.') from None
     status = 'live, only inside a signed voice window' if selected == LIVE else 'buffered turns only'
     print(f'Selected: {selected} / {DEFAULT_VOICE} ({status}). No session started.')
+    print('Voice window: {window_minutes} minutes unless you ask for another, at most {window_longest_minutes}. '
+          'Paid voice: at most {live_daily_minutes} minutes a day.'.format(**limits))
 
 
 if __name__ == '__main__':
