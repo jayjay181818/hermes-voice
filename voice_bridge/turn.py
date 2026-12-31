@@ -34,6 +34,7 @@ class Turns:
         self.limit = limit
         self.window = window
         self.current = self.pending = None
+        self.name = None  # the conversation of a live request while Hermes works on it
         self.jobs = set()
         self.uncertain = bool(store.outstanding())
 
@@ -85,6 +86,8 @@ class Turns:
                                   else self._submit(name,turn,text))
         self.jobs.add(job)
         job.add_done_callback(self._done)
+        if live:
+            self.name = name
         reply = await asyncio.shield(job)
         if reply is TooLong:
             raise Overlong('too long')
@@ -119,6 +122,7 @@ class Turns:
                 raise Unspeakable('private or unprintable')
             return reply
         finally:
+            self.name = None
             if turn == self.current:
                 self.current = None
 

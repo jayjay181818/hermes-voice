@@ -21,6 +21,8 @@ _POLICY = (
     'guess. Handle only greetings, thanks, and asking somebody to repeat themselves. While you wait, say a '
     'few words at most. When a result arrives, say it as given: keep every name, number, date, negation '
     'and question exact and add nothing to it. Never say something was done unless the result says so. '
+    'When Hermes asks for an approval, only the words I approve, or approved, give it. If somebody only says '
+    'yes, tell them to say I approve. Never say that something is approved yourself. '
     'Stay quiet when people are not talking to you. Delivery style only: ')
 
 

@@ -67,14 +67,33 @@ validated, replaced or included. Never execute a modified checkout to test it.
 * A server-only durable setting binds that owner and is checked at admission and
   recovery. Stock v1.1.2 rejects the extra setting. Both fresh and reused agents
   must match the execution context; a sticky agent stamp and stable route cover
-  worker threads and physical session rotations. The guard suppresses tool schemas
-  and background review, but **execution** is independently denied before Relay
-  and at `_dispatch_authorized_once`, including concurrent order-gate handling.
-  The existing shared scope refusal hook also denies nested registry/inline calls
-  in the voice context. Provider assembly rejects tool-bearing requests and
-  unsupported modes instead of selecting a different model. No tool exceptions,
-  approval bypass or text-based unlock. Input and publication consent remain
-  separate bridge responsibilities, never exact-action tool approvals.
+  worker threads and physical session rotations. The guard suppresses background review. A voice agent found outside its own
+  turn's context can run nothing. Provider assembly accepts only functions Hermes
+  runs itself and the provider's web search, and refuses unsupported modes instead
+  of selecting a different model.
+* Tools: `tool_policy_block`, where Hermes judges the final arguments of direct
+  and nested calls, applies the profile's own rules first and then `tool_block`.
+  `FREE`, lights, a few public sites and harmless home readings (weather, lights,
+  temperature, air) run; presence, locks and any other web address ask. Anything else, unknown names included, is put to the
+  owner through Hermes' own approval queue and Telegram buttons, one call at a
+  time, once only, showing every argument. In Telegram only the person whose private
+  chat is the home may answer, whatever the general approver settings say. At
+  most four questions and 110 seconds per request, all inside 125 seconds of its start; a no, silence, a fault, a call too long to show whole or a
+  missing private chat blocks the call and everything queued behind it.
+  The same question can be settled aloud: `POST /v1/voice/approval` tells the paired
+  relay which call is waiting, and takes a yes or no to exactly that id, once, and
+  only after the Telegram message was delivered. The first answer wins and the
+  message then says it was given aloud. **This does not identify the speaker**: the
+  owner chose that anybody in the room can approve anything. The relay accepts only
+  an explicit "I approve" or "approved" that follows the whole question; a yes alone is not one. Approving a program (`terminal`, `execute_code`,
+  a delegated agent) approves what that program does. Signs in the spoken portion
+  of a program are named. Long descriptions can be shortened with a spoken warning;
+  approval still covers the entire call. Check the Telegram card before approving.
+  A question with a word that goes with secrets anywhere in it (key, code, PIN,
+  password, token and the like, harmless or not), one that types text
+  into a form field (it may be one for a password), or could
+  sound like a different one, has no spoken form: the guard refuses a spoken yes to
+  it, and it waits for Telegram.
 
 ## Boundaries and later cutover (not authorized by a build)
 

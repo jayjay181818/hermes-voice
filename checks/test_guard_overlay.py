@@ -204,10 +204,10 @@ def modules(root, images):
     runner = type('TurnRunner', (), dict(execution, _load_turn_history=reader._load_turn_history))
     stub('gateway.session_execution', GatewaySessionAgentMixin=runner)
     stub('gateway.run_turn_runner', TurnRunner=runner)
-    context = load(b.CONTEXT, 'hosted_tool_refusal', _hosted=lambda: False)
+    policy = load(b.POLICY, 'tool_policy_block', _evaluate=nothing, logger=Mock(), _unavailable_message=lambda name: 'BLOCKED: policy')
     tools = load(b.TOOLS, '_ToolCallRef _ManagedToolResult _dispatch_authorized_once _run_agent_tool_execution_middleware',
                  turn_tool_tally=Obj(track_attempt=lambda fn: fn), dataclass=dataclass, field=field,
-                 DispatchFacts=dict, hosted_tool_refusal=context.hosted_tool_refusal, threading=threading)
+                 DispatchFacts=dict, hosted_tool_refusal=nothing, threading=threading)
     load(b.PROVIDER, 'build_planned_kwargs build_request_payload', sanitize_outbound_kwargs=nothing)
     routes = load(b.ROUTES, '_settled _responses_fingerprint_keys _response_identity _matching_replay '
                   '_store_nonstream_response _message_item _response_status', web=web, logger=Mock(),
@@ -226,7 +226,7 @@ def modules(root, images):
                _resolve_media_to_data_urls=forbid, secrets_match=lambda a, b: a == b,
                bearer_token=lambda text: text.removeprefix('Bearer '), logger=Mock())
     attrs = methods(b.API, 'APIServerAdapter', '_check_auth _expected_api_key _auth_failed_response '
-                    '_handle_capabilities _handle_voice_responses _voice_ready _parse_session_key_header')
+                    '_handle_capabilities _handle_voice_responses _handle_voice_approval _voice_ready _parse_session_key_header')
     attrs['_handle_responses'] = api._admit_api_agent_request(mixin._handle_responses)
     adapter = type('Adapter', (mixin,), attrs)
     return Obj(**locals())
@@ -264,7 +264,9 @@ class Overlay(unittest.TestCase):
                                        logical_owner=str, physical_target=lambda target: target.session_id,
                                        _require_admission_open=nothing, gate_refusal=nothing, epoch=1)
         a._app = Obj(router=Obj(routes=lambda: [Obj(method='POST', resource=Obj(canonical=v.PATH),
-                                                    handler=a._handle_voice_responses)]))
+                                                    handler=a._handle_voice_responses),
+                                                Obj(method='POST', resource=Obj(canonical=v.ASK_PATH),
+                                                    handler=a._handle_voice_approval)]))
         a._api_key, a._model_name, a._cors_origins = 'synthetic', 'fixture', ()
         a.db = self.db
         a._current_response_store = a._ensure_store = lambda: a.db
@@ -461,7 +463,7 @@ class Overlay(unittest.TestCase):
                             (self.m.tools, '_run_agent_tool_execution_middleware'),
                             (self.m.admit, 'prepare_context'), (self.m.turn, 'admit_api_steps'),
                             (self.m.guard, 'denied'), (self.m.guard, 'bind_agent'),
-                            (self.m.runner, '_resolve_turn_agent'), (self.m.context, 'hosted_tool_refusal')]:
+                            (self.m.runner, '_resolve_turn_agent'), (self.m.policy, 'tool_policy_block')]:
             with patch.object(owner, attr, nothing):
                 self.assertIs(self.caps(), False)
                 self.post(expected=503)
@@ -493,17 +495,25 @@ class Overlay(unittest.TestCase):
             for cached in (False, True):
                 agent.tools = [1]
                 self.assertEqual(self.resolve(agent, cached), (agent, cached))
-                self.assertEqual(agent.tools, [])
+                self.assertEqual(agent.tools, [1])
                 self.assertTrue(agent.skip_background_review)
+                self.assertFalse(self.m.guard.detached(agent))
             with patch.dict(self.calls[0][2], voice_target='foreign'), self.assertRaises(PermissionError):
                 self.resolve(agent, True)
-            self.assertEqual(self.m.context.hosted_tool_refusal('any'), 'voice_tools_disabled')
+            judge = self.m.policy.tool_policy_block
+            self.assertIn('BLOCKED', judge('any', {}))  # no reachable owner here
+            self.assertIsNone(judge('web_search', {}))
+            with patch.object(self.m.guard, 'tool_block', side_effect=RuntimeError):
+                self.assertIn('BLOCKED', judge('web_search', {}))
+            with patch.object(self.m.policy, '_evaluate', lambda *a: 'BLOCKED: own rule'):
+                self.assertEqual(judge('web_search', {}), 'BLOCKED: own rule')
             agent._chat_id = 'other'
             with self.assertRaises(PermissionError):
                 self.resolve(agent, True)
         finally:
             current.reset(token)
-        self.assertIsNone(self.m.context.hosted_tool_refusal('any'))
+        self.assertIsNone(self.m.policy.tool_policy_block('any', {}))
+        self.assertTrue(self.m.guard.detached(agent))
         self.assertTrue(self.m.guard.denied(agent))
 
     def test_real_executor_both_boundaries(self):
@@ -533,13 +543,17 @@ class Overlay(unittest.TestCase):
         agent = Obj(session_id=SID, api_mode='chat_completions', provider='fixture', tools=[])
         agent._build_api_kwargs = lambda m: {'messages': m}
         self.assertEqual(provider.build_planned_kwargs(agent, [], []), {'messages': []})
-        agent._build_api_kwargs = lambda m: {'tools': [{'type': 'web_search'}]}
+        agent._build_api_kwargs = lambda m: {'tools': [{'type': 'mcp'}]}
         with self.assertRaises(PermissionError):
             provider.build_planned_kwargs(agent, [], [])
 
     def test_nonvoice_dispatch_control(self):
         te = self.m.tools
         cm = lambda *args: nullcontext()
+        # The stubs below replace shared names: put them back for the tests that follow.
+        for name in ('approval.tool_policy', 'agent.relay_tools', 'hermes_cli.middleware'):
+            if name in sys.modules:
+                self.addCleanup(vars(sys.modules[name]).update, dict(vars(sys.modules[name])))
         stub('approval.tool_policy', tool_policy_block=nothing)
         stub('agent.terminal_approval_batch', prepare_current_terminal=nothing, bind_prepared_dispatch=lambda f: f)
         stub('agent.tool_attempts', bind_attempt_recorder=lambda f: f)
@@ -570,6 +584,7 @@ class Overlay(unittest.TestCase):
                 b.overlay({**self.before, name: self.before[name] + b' '})
         self.assertNotIn(v.PATH.encode(), self.before[b.API])
         self.assertIn(b'("POST", "/v1/voice/responses", self._handle_voice_responses)', self.images[b.API])
+        self.assertIn(b'("POST", "/v1/voice/approval", self._handle_voice_approval)', self.images[b.API])
         self.assertNotIn('gateway/run_turn_runner.py', self.images)
         self.assertNotIn('agent/agent_runtime_helpers.py', self.images)
 

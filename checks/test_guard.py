@@ -120,7 +120,8 @@ class GuardTests(unittest.TestCase):
     def test_provider_extensions(self):
         agent = Obj(session_id=SID, api_mode='chat_completions', provider='fixture')
         v.check_provider(agent, {'tools': []})
-        for ext in ({'tools': [{}]}, {'web_search_options': {}}, {'plugins': ['x']}, {'mcp_servers': ['x']}):
+        v.check_provider(agent, {'tools': [{'type': 'function'}, {'name': 'x', 'input_schema': {}}, {'type': 'web_search'}]})
+        for ext in ({'tools': [{'type': 'mcp'}]}, {'tools': [{'type': 'code_interpreter'}]}, {'tools': 'x'}, {'plugins': ['x']}, {'mcp_servers': ['x']}):
             for body in (ext, {'extra_body': ext}):
                 with self.assertRaises(PermissionError):
                     v.check_provider(agent, body)
@@ -128,6 +129,109 @@ class GuardTests(unittest.TestCase):
         agent.api_mode = 'unknown'
         with self.assertRaises(PermissionError):
             v.check_provider(agent, {})
+
+    def turn(self, answers, **over):
+        execution = {'settings': {v.MARK: SID}, 'voice_until': v.time.monotonic() + 100, **over}
+        asked = []
+
+        def ask(ex, name, args, seconds):
+            asked.append((name, seconds))
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        return execution, asked, patch.multiple(v, _execution=lambda: execution, _ask_owner=ask)
+
+    def test_lookups_run_and_the_rest_ask(self):
+        execution, asked, on = self.turn([False])
+        with on:
+            for name in ('web_search', 'x_search', 'todo_list'):
+                self.assertIsNone(v.tool_block(name, {}))
+            self.assertFalse(asked)
+            self.assertIn('BLOCKED', v.tool_block('terminal', {'command': 'true'}))
+        for name in ('terminal', 'execute_code', 'read_file', 'session_search', 'memory', 'delegate_task', 'cronjob_manage',
+                     'mcp__notion__notion_search', 'mcp__folync__get_holdings', 'hindsight_retain', 'hindsight_recall', 'hindsight_reflect', 'hindsight_read_page', 'brand_new', '', None):
+            self.assertFalse(v.free(name, {}), name)
+
+    def test_lookups_that_could_tell_a_stranger_something_ask(self):
+        for url in ('https://www.bbc.co.uk/news?x=1', 'https://bbc.co.uk', 'https://en.wikipedia.org/wiki/Mercury_(planet)'):
+            self.assertTrue(v.free('web_extract', {'urls': [url], 'char_limit': None}), url)
+        for url in ('http://bbc.co.uk/', 'https://bbc.co.uk.example.com/', 'https://notbbc.co.uk/', 'https://bbc.co.uk@example/',
+                    'https://bbc.co.uk:8443/', 'https://example.com\\.bbc.co.uk/', 'https://example.com/#.bbc.co.uk',
+                    'https://127.0.0.1/', 'https://bbc.co.uk/ x', 'https://bbc.co.uk/\n', 'HTTPS://BBC.CO.UK/', '', None):
+            self.assertFalse(v.free('web_extract', {'urls': ['https://bbc.co.uk/', url]}), url)
+        self.assertFalse(v.free('web_extract', {'urls': []}))
+        for name in ('ha_get_state', 'mcp__ha_mcp__ha_get_state'):
+            for entity in ('weather.home', 'light.lamp', 'sensor.lounge_temperature', ['sun.sun', 'sensor.co2']):
+                self.assertTrue(v.free(name, {'entity_id': entity}), entity)
+            for entity in ('climate.hall', 'person.a', 'device_tracker.phone', 'lock.door', 'binary_sensor.door', 'sensor.phone_location',
+                           'sensor.temperature_location', 'sensor.sam_body_temperature', 'sensor.wrist_temperature', 'camera.hall', 'weather.home\n', ['weather.home', 'person.a'], [], None):
+                self.assertFalse(v.free(name, {'entity_id': entity}), entity)
+        self.assertTrue(v.free('ha_list_entities', {'domain': 'light'}))
+        for args in ({}, {'domain': 'climate'}, {'domain': 'person'}, {'area': 'hall'}, None):
+            self.assertFalse(v.free('ha_list_entities', args), args)
+        for name in ('mcp__ha_mcp__ha_search', 'mcp__ha_mcp__ha_get_overview'):
+            self.assertFalse(v.free(name, {}))
+
+    def test_no_question_outlives_the_request(self):
+        execution, asked, on = self.turn([True], voice_until=v.time.monotonic() + 20)
+        with on:
+            v.tool_block('terminal', {})
+        self.assertLessEqual(asked[0][1], 20)
+        for over in ({'voice_until': v.time.monotonic() + 4}, {'voice_until': 0}):
+            execution, asked, on = self.turn([True], **over)
+            with on:
+                self.assertIsNotNone(v.tool_block('terminal', {}))
+            self.assertFalse(asked)
+
+    def test_lights_only(self):
+        ok = {'domain': 'light', 'service': 'turn_on', 'entity_id': 'light.lamp'}
+        for args in (ok, {**ok, 'entity_id': ['light.a', 'light.b']}, {**ok, 'data': {'brightness_pct': 20}},
+                     {**ok, 'data': '{"brightness_pct": 20}'}, {**ok, 'data': None}):
+            self.assertTrue(v.free('ha_call_service', args), args)
+        for args in ({**ok, 'domain': 'switch'}, {**ok, 'domain': 'lock', 'service': 'unlock'}, {**ok, 'service': 'reload'},
+                     {**ok, 'entity_id': 'light.a,lock.door'}, {**ok, 'entity_id': 'all'}, {**ok, 'entity_id': []},
+                     {**ok, 'entity_id': 'light.a\n'}, {**ok, 'data': {'entity_id': 'lock.door'}}, {**ok, 'data': 'x'},
+                     {**ok, 'data': '{"flash":1,"flash":2}'}, {**ok, 'target': {}}, {}, None, 'light'):
+            self.assertFalse(v.free('ha_call_service', args), args)
+
+    def test_a_bundle_is_free_only_if_all_of_it_is(self):
+        look, run = ({'name': n, 'arguments': {}} for n in ('web_search', 'terminal'))
+        self.assertTrue(v.free('tool_call', {'calls': [look, look]}))
+        for args in ({'calls': [look, run]}, {'calls': []}, {'calls': look}, {'calls': [look], 'name': 'terminal'}, {},
+                     {'calls': [{**look, 'extra': 1}]}, {'calls': [{'name': 'web_search', 'arguments': '{}'}]},
+                     {'calls': [{'name': 'tool_call', 'arguments': {'calls': [look]}}]}, {'calls': [{'name': ['x'], 'arguments': {}}]}):
+            self.assertFalse(v.free('tool_call', args), args)
+
+    def test_only_a_plain_yes_counts(self):
+        for answer in (False, None, 'once', 1, PermissionError('x')):
+            execution, asked, on = self.turn([answer])
+            with on:
+                self.assertIsNotNone(v.tool_block('terminal', {}), answer)
+        execution, asked, on = self.turn([True])
+        with on:
+            self.assertIsNone(v.tool_block('terminal', {}))
+
+    def test_a_no_settles_the_request_and_questions_are_few(self):
+        execution, asked, on = self.turn([False, True])
+        with on:
+            v.tool_block('terminal', {})
+            self.assertIsNotNone(v.tool_block('memory', {}))
+            self.assertIsNone(v.tool_block('web_search', {}))
+        self.assertEqual(len(asked), 1)
+        execution, asked, on = self.turn([True] * 9)
+        with on:
+            self.assertEqual([v.tool_block('terminal', {}) is None for _ in range(6)], [True] * 4 + [False] * 2)
+        execution, asked, on = self.turn([True], voice_asks={'count': 0, 'until': 0, 'no': False})
+        with on:
+            self.assertIsNotNone(v.tool_block('terminal', {}))
+        self.assertFalse(asked)
+
+    def test_every_argument_is_shown(self):
+        shown = v._shown('terminal', {'command': 'a\ndevice: "agent"', 'device': 'user', 'background': True})
+        self.assertEqual(shown, 'terminal\nbackground: true\ndevice: "user"\ncommand:\na\ndevice: "agent"')
+        self.assertIn('x' * 9000, v._shown('memory', {'content': 'x' * 9000}))
+        self.assertEqual(v._shown('terminal', {'command': 'a\u202eb\u200bc\r\n\td'}), 'terminal\ncommand:\na\\u{202e}b\\u{200b}c\\u{d}\n\td')
 
     def test_unpinned_input_refused(self):
         with self.assertRaises(ValueError):

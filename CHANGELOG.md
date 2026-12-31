@@ -4,6 +4,32 @@ This fork keeps its own version line. Versions before 1.0.0-beta.1 are the origi
 ([ericgla/hermes-agent-home-assistant-voice](https://github.com/ericgla/hermes-agent-home-assistant-voice)).
 Every part (relay, speaker add-on, Home Assistant integration) carries the same version; run matching ones.
 
+## [Unreleased]
+
+### Added
+
+- **Tools by voice.** Lookups and lights run at once; every other call waits for one approval.
+- **Approval by voice.** It can be said aloud or tapped in the owner's private Telegram chat, whichever comes first.
+  A voice is not checked: anybody near the speaker can approve. It takes "I approve" or "approved"; after a yes alone the speaker says so. Silence is a no.
+  Signs in a command are read out by name. What has a word such as key, code or PIN in it, types into a form, or could mislead when read out, is left to the chat.
+- An optional second key (`state/desk.pub`, `operator/desk.py`) that can open a voice window and nothing else.
+- It says once that it is still working when an answer takes longer than 14 seconds.
+
+### Fixed
+
+- **Speech at wake-up (experimental):** try to catch requests spoken over the wake sound and quieter speech after it. The extra check starts a session only; spoken approval still requires the separate, stricter check. Noise can trigger a paid session. A timeout reports counts and levels, not audio or words. Tested with synthetic input, not verified in a real room.
+- **Gateway guard:** with a memory provider and an MCP server configured, the guard refused every voice request.
+
+### Security
+
+- Invisible characters are written out in an approval question. Body-temperature sensors are no longer a free lookup.
+
+### Changed
+
+- A conversation waits up to 130 seconds for Hermes, not 45, so there is time to approve something.
+
+- The default voice is Marin instead of Cedar, on both engines.
+
 ## [1.0.0-beta.1] - 2026-12-30
 
 First release of the rework. **Experimental:** tested offline and against the speaker firmware's own add-on

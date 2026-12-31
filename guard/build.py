@@ -16,7 +16,7 @@ ADMIT = 'gateway/platforms/api_server_response_admissions.py'
 TURN = 'gateway/session_api_turn.py'
 EXECUTION = 'gateway/session_execution.py'
 TOOLS = 'agent/tool_executor.py'
-CONTEXT = 'tools/context.py'
+POLICY = 'approval/tool_policy.py'
 PROVIDER = 'agent/turn_api_request.py'
 NEW = 'agent/voice_guard.py'
 PINS = {
@@ -26,7 +26,7 @@ PINS = {
     TURN: 'e01327dea8eaf0f79862e84ef32725e0499bd01e2a633deb645458bdf51bbd29',
     EXECUTION: '7ac9496ed4f094abef45021c2b5865a61225d7b6af2ef39f9e009503440abec5',
     TOOLS: '1f7871039aff926abd499cce36c79028b597c599155d0c74ce2ba212b0513ac2',
-    CONTEXT: '1926ffcb47b7cd64c46f4c82ad5d4377af9560077a86f536053ac3af2facfafa',
+    POLICY: '81f86d6693a7ea809406239ec6617a18e7906814549af48e633e0e3ff9730727',
     PROVIDER: '8a6ded373067db3b85e493af14ace7a7234fc28a132fc48a666374680473c5cc',
 }
 
@@ -84,6 +84,10 @@ def overlay(before):
         from agent.voice_guard import handle_voice
         return await handle_voice(self, request, web)
 
+    async def _handle_voice_approval(self, request):
+        from agent.voice_guard import handle_approval
+        return await handle_approval(self, request, web)
+
     def _voice_ready(self, request):
         try:
             from agent.voice_guard import ready
@@ -92,9 +96,10 @@ def overlay(before):
             return False
 ''')
     after(API, '            ("POST", "/v1/responses", self._handle_responses),',
-          '            ("POST", "/v1/voice/responses", self._handle_voice_responses),\n')
+          '            ("POST", "/v1/voice/responses", self._handle_voice_responses),\n'
+          '            ("POST", "/v1/voice/approval", self._handle_voice_approval),\n')
     after(API, '                self._app.router.add_route(method, path, handler)',
-          '                if path == "/v1/voice/responses":\n                    continue\n')
+          '                if path in ("/v1/voice/responses", "/v1/voice/approval"):\n                    continue\n')
     after(API, '            **_STATIC_FEATURE_FLAGS,',
           '            "voice_guard_v1": self._voice_ready(request),\n')
     replace(API, '                if len(entry) < 3 or features[entry[2]]},\n        })',
@@ -164,24 +169,25 @@ def overlay(before):
 
     # These short circuits precede Relay, plugin middleware, approvals and SDK wrappers.
     # Advance the concurrent order gate without publishing a tool-start callback.
-    after(TOOLS, '    """Run Relay rewrites before Hermes policy and dispatch exactly once."""', '''    from agent.voice_guard import DENIAL, denied
-    if denied(agent):
+    after(TOOLS, '    """Run Relay rewrites before Hermes policy and dispatch exactly once."""', '''    from agent.voice_guard import DENIAL, detached
+    if detached(agent):
         if begin_execution is not None:
             begin_execution(None)
         return _ManagedToolResult(result=DENIAL, args=function_args, middleware_trace=[],
                                   blocked=True, dispatched=False)
 ''')
     after(TOOLS, '        return _blocked_tool_result(agent, ref, block_body=body, block_error_type=error_type, guardrail_decision=decision)', '''
-    from agent.voice_guard import DENIAL, denied
-    if denied(agent):
+    from agent.voice_guard import DENIAL, detached
+    if detached(agent):
         _advance_start_order()
         state.blocked = True
         return DENIAL
 ''')
-    replace(CONTEXT, '    if not _hosted() or tool_name in HOSTED_TOOL_ALLOWLIST:', '''    from agent.voice_guard import in_voice_turn
-    if in_voice_turn():
-        return 'voice_tools_disabled'
-    if not _hosted() or tool_name in HOSTED_TOOL_ALLOWLIST:''')
+    # Both of Hermes' dispatch paths, direct and nested, judge the final arguments here, and a
+    # fault inside it blocks the call. The profile's own rules are applied first.
+    replace(POLICY, '        return _evaluate(tool_name, args, approval_callback)\n', '''        from agent.voice_guard import tool_block
+        return _evaluate(tool_name, args, approval_callback) or tool_block(tool_name, args)
+''')
     after(PROVIDER, '    sanitize_outbound_kwargs(agent, api_kwargs)', '''    from agent.voice_guard import check_provider
     check_provider(agent, api_kwargs)
 ''')

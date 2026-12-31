@@ -243,8 +243,10 @@ async def run_live(root, cfg, dotenv_values):
         tls = server_tls(root)
         keys = dotenv_values(Path.home()/'.hermes'/'.env',interpolate=False)
         window = Window(usual=limits['window_minutes']*60, longest=limits['window_longest_minutes']*60)
+        desk = root/'desk.pub'
         consent = Consent(load_ssh_public_key((root/'owner.pub').read_bytes()),
-                          json.dumps(scope,separators=(',',':')), window=window)
+                          json.dumps(scope,separators=(',',':')), window=window,
+                          desk=load_ssh_public_key(desk.read_bytes()) if desk.exists() else None)
         async with private_client() as http:
             gateway = Gateway(http,keys['API_SERVER_KEY'])
             if not await gateway.ready():

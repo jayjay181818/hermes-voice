@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import importlib.util
+import io
 import json
 from pathlib import Path
 import struct
@@ -61,6 +62,18 @@ class WindowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.talk(b'close\n'), b'closed\n')
         self.assertFalse(self.window.active)
 
+    async def test_the_desk_key_opens_windows_and_nothing_else(self):
+        desk = Ed25519PrivateKey.generate()
+        self.assertEqual(await self.talk(b'window 60\n', desk.sign), b'')
+        self.consent.desk = desk.public_key()
+        self.assertEqual(await self.talk(b'window 60\n', Ed25519PrivateKey.generate().sign), b'')
+        self.assertEqual(await self.talk(b'window 60\n', desk.sign), b'open\n')
+        self.assertEqual(await self.talk(b'close\n'), b'closed\n')
+        waiting = asyncio.create_task(self.consent.ask('publish', 'Text', '1' * 32))
+        await asyncio.sleep(0)
+        await self.talk(b'', desk.sign)
+        self.assertFalse(await asyncio.wait_for(waiting, 2))
+
     async def test_a_signature_opens_one_window_once(self):
         kept = []
         def sign(wire):
@@ -74,7 +87,7 @@ class WindowTest(unittest.IsolatedAsyncioTestCase):
     async def test_terms_are_what_is_signed(self):
         offer = json.loads(await self.talk(b'window 60\n'))
         self.assertIn('anyone near the speaker', offer['terms'])
-        self.assertIn('Tools stay blocked', offer['terms'])
+        self.assertIn('a yes from ANYONE near the speaker', offer['terms'])
         self.assertEqual(offer['purpose'], 'speaker-window-v1')
 
     async def test_the_owners_lengths(self):
@@ -225,7 +238,7 @@ class SessionAgreement(unittest.IsolatedAsyncioTestCase):
 
     async def test_nothing_is_heard_by_a_session_that_differs(self):
         changes = {
-            'voice': lambda s: s['audio']['output'].update(voice='marin'),
+            'voice': lambda s: s['audio']['output'].update(voice='cedar'),
             'model': lambda s: s.update(model='gpt-live-1.1'),
             'recording': lambda s: s.update(store=True),
             'tools': lambda s: s.update(delegation={'type': 'responses'}),
@@ -356,6 +369,23 @@ class Playback(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([gate.hear(frame) for _ in range(3)], [False, False, True])
         quiet = talk.Onset()
         self.assertFalse(any(quiet.hear(struct.pack('<h', 60) * 320) for _ in range(500)))
+
+    def test_what_opens_the_line(self):
+        def heard(level, playing, frames=400):
+            onset, opening = talk.Onset(), talk.Opening()
+            pcm = struct.pack('<h', level) * 320
+            for _ in range(50):
+                onset.hear(struct.pack('<h', 40) * 320)
+            hits = 0
+            for _ in range(frames):
+                onset.hear(pcm)
+                hits += opening.hear(onset.level, onset.floor, playing)
+            return bool(hits)
+        self.assertTrue(heard(2000, True, 5))    # straight on, over the wake sound
+        self.assertFalse(heard(2000, True, 4))   # a click
+        self.assertFalse(heard(400, True))       # what is left of the wake sound
+        self.assertTrue(heard(200, False, 5))    # quietly, after it
+        self.assertFalse(heard(100, False))      # the room
 
 
 class Release(unittest.IsolatedAsyncioTestCase):
@@ -583,6 +613,25 @@ class Conversations(unittest.IsolatedAsyncioTestCase):
         self.opening.set()
         await asyncio.wait_for(job, 2)
         self.assertEqual(paid.heard, 6400)
+
+    async def test_a_request_said_in_one_breath_with_the_wake_word(self):
+        job = self.wake(speak=False)
+        for _ in range(50):
+            self.site.sound(self.turn, talk.PLAYING, LOUD[:640])
+        await self.until(lambda: self.paid and self.paid[-1].heard >= 50 * 640)  # all of it, from the first word
+        self.assertEqual(self.site.talk[0].voice_at, 0.0)  # but nobody who could approve anything
+        self.window.close()
+        await asyncio.wait_for(job, 1)
+
+    async def test_silence_costs_nothing_and_says_what_was_heard(self):
+        with patch.object(talk.Conversation, 'START', .1), patch('sys.stderr', new_callable=io.StringIO) as log:
+            job = self.wake(speak=False)
+            for flags in (talk.PLAYING, 0):
+                for _ in range(20):
+                    self.site.sound(self.turn, flags, bytes(640))
+            await asyncio.wait_for(job, 1)
+        self.assertEqual(self.paid, [])
+        self.assertIn('nobody spoke: 40 frames, 20 while playing', log.getvalue())
 
     async def test_no_window_no_listening(self):
         self.window.close()
@@ -914,6 +963,7 @@ class Settings(unittest.IsolatedAsyncioTestCase):
         s = live_start({'style': 'Brief.'})['session']
         self.assertIs(s['store'], False)
         self.assertIn('Delegate every question', s['instructions'])
+        self.assertIn('tell them to say I approve', s['instructions'])
         self.assertEqual(s['audio']['format']['rate'], live.RATE)
 
 

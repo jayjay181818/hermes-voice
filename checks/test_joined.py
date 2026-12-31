@@ -47,9 +47,10 @@ class LocalGatewayHTTP:
         return self.http.get(self.origin + guard.CAPS, **kwargs)
 
     def post(self, url, **kwargs):
-        if url != 'http://127.0.0.1:8642' + guard.PATH:
+        path = url.removeprefix('http://127.0.0.1:8642')
+        if path not in (guard.PATH, guard.ASK_PATH):
             raise AssertionError('unexpected URL')
-        return self.http.post(self.origin + guard.PATH, **kwargs)
+        return self.http.post(self.origin + path, **kwargs)
 
 
 class Joined(unittest.IsolatedAsyncioTestCase):
@@ -80,10 +81,12 @@ class Joined(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(guard, '_available', lambda adapter: self.available))
         app = web.Application()
         self.adapter = Obj(_app=app, _api_key='fixture', _handle_voice_responses=self.voice,
+                           _handle_voice_approval=self.approval,
                            _check_auth=lambda r: None if r.headers.get('Authorization') == 'Bearer fixture' else False,
                            _handle_responses=self.respond)
         app.router.add_get(guard.CAPS, self.capabilities)
         app.router.add_post(guard.PATH, self.voice)
+        app.router.add_post(guard.ASK_PATH, self.approval)
         port = await self.serve(app)
         http = await self.enterAsyncContext(aiohttp.ClientSession(trust_env=False,
                              connector=aiohttp.TCPConnector(force_close=True)))
@@ -113,6 +116,9 @@ class Joined(unittest.IsolatedAsyncioTestCase):
     async def voice(self, request):
         self.posts.append(request.headers.get('Idempotency-Key'))
         return await guard.handle_voice(self.adapter, request, web)
+
+    async def approval(self, request):
+        return await guard.handle_approval(self.adapter, request, web)
 
     async def respond(self, request, *, voice):
         self.body = guard.voice_body(await request.read())

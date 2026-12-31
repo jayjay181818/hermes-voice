@@ -10,11 +10,13 @@ from collections import deque
 from contextlib import asynccontextmanager
 import hashlib
 import json
+import re
 import secrets
 import struct
+import sys
 import time
 
-from .gateway import valid_utterance
+from .gateway import valid_utterance, without_private
 from .live import RATE, LiveSession, USD_PER_SECOND
 from .state import control
 from .turn import Busy, Overlong, Unspeakable
@@ -126,13 +128,42 @@ class Onset:
     def __init__(self):
         self.floor = 80.0
         self.run = 0
+        self.level = 0.0
 
     def hear(self, pcm):
         samples = memoryview(pcm).cast('h')
-        level = (sum(v * v for v in samples) / len(samples)) ** .5
+        level = self.level = (sum(v * v for v in samples) / len(samples)) ** .5
         self.floor = min(level, self.floor * 1.002 + .01)
         self.run = self.run + 1 if level > max(250, 3 * self.floor) else 0
         return self.run >= 3
+
+
+class Opening:
+    """Whether anybody has spoken since the wake word, before anything is paid for.
+
+    The wake sound is still playing while people run straight on, so its frames count too, if they
+    are well over what the echo canceller leaves of it. This only opens the line: it is never taken
+    for a person when something is to be approved.
+    """
+    QUIET, OVER_TONE = 150, 600
+
+    def __init__(self):
+        self.run = self.frames = self.playing = 0
+        self.top = self.top_playing = 0.0
+
+    def hear(self, level, floor, playing):
+        self.frames += 1
+        if playing:
+            self.playing += 1
+            self.top_playing = max(self.top_playing, level)
+        else:
+            self.top = max(self.top, level)
+        self.run = self.run + 1 if level > max(self.OVER_TONE if playing else self.QUIET, 3 * floor) else 0
+        return self.run >= 5
+
+    def __str__(self):
+        return (f'{self.frames} frames, {self.playing} while playing; loudest {self.top:.0f}, '
+                f'{self.top_playing:.0f} while playing')
 
 
 class Voice:
@@ -152,6 +183,7 @@ class Voice:
         self.speaking = self.flushing = False
         self.cut = self.held = None
         self.person = 0.0  # when somebody was last heard, for what follows an interruption
+        self.lost = 0  # pieces of speech the room never got
         self.sent_first = None
         self.backlog = 0
         self.wake = asyncio.Event()
@@ -170,6 +202,7 @@ class Voice:
             # The rest of the sentence that was talked over, until the model stops to listen.
             talking = gap < self.STOPPED or now - self.person < self.STOPPED
             if self.flushing or (talking and now - self.cut < self.CUT) or not loud:
+                self.lost += loud
                 return
             self.cut = None
         if not loud and gap > self.PAUSE:
@@ -222,22 +255,74 @@ class Voice:
         self.speaking = self.flushing = False
 
 
+_FILLER = re.compile(r"\b(?:um+|uh+|er+m?|oh|well|please|hermes|thanks|thank you)\b")
+_YES = re.compile(r'(?:(?:yes|yeah|yep|yup|ok|okay|sure|absolutely|of course|do it|go ahead|go for it|you can|i do|'
+                  r'i approve(?: it| this| that)?|approved|approve(?: it)?|i confirm|confirm(?:ed)?|thats fine|thats right)(?: |$))+')
+_CLEAR = re.compile(r'\b(?:i approve|approved)\b')
+_NO = re.compile(r'\b(?:no|nope|nah|not|dont|never|stop|cancel|deny|refuse|wait|disapproved?|reject(?:ed)?|declined?)\b')
+BARE = 'bare'
+
+
+def yes_or_no(text):
+    """True only for 'I approve' or 'approved', with at most other words of a yes. Any kind of no is a no.
+
+    BARE is a yes without those words: it approves nothing. The rest is None: not an answer."""
+    text = _FILLER.sub(' ', re.sub("['\u2019]", '', text.casefold()))
+    words = ' '.join(' '.join(re.findall(r'\w+', text)).replace('do you approve', ' ').split())  # the question's own echo
+    return False if _NO.search(words) else None if not _YES.fullmatch(words) else True if _CLEAR.search(words) else BARE
+
+
+_SIGNS = {'slash': '/', 'dash': '-', 'hyphen': '-', 'minus': '-', 'dot': '.', 'point': '.', 'percent': '%', 'plus': '+',
+          'equals': '=', 'asterisk': '*', 'star': '*', 'tilde': '~', 'pipe': '|', 'ampersand': '&', 'underscore': '_'}
+_NAMED = {'(': 'open bracket', ')': 'close bracket', '[': 'open square bracket', ']': 'close square bracket', '{': 'open brace',
+          '}': 'close brace', '`': 'backtick', '\\': 'backslash', '#': 'hash', '^': 'caret', '$': 'dollar sign', '@': 'at sign',
+          '<': 'less than', '>': 'greater than'}
+
+
+def was_said(question, heard):
+    """Whether the voice said exactly this question: it may paraphrase, and is not trusted to have asked.
+
+    Every word, number and sign, in order. Only case, spacing and the punctuation of a sentence may differ.
+    """
+    def words(text):
+        text = re.sub("['\u2019]", '', text.casefold())
+        text = ''.join(f' {_NAMED[c]} ' if c in _NAMED else c for c in text)
+        text = re.sub(r'(?<=\d),(?=\d{3}(?!\d))', '', text)       # 1,000
+        text = re.sub(r'(?<=[^\W\d_])-(?=[^\W\d_])', ' ', text)   # follow-up, but not -5 or -rf
+        text = re.sub(r'(?<!\w)\.(?!\w)|(?<=\w)\.(?!\w)|[,:;?!"\u201c\u201d]', ' ', text)   # not 1.5 or a.txt
+        return [_SIGNS.get(w, w) for w in re.findall(r'[^\W_]+|[^\w\s]|_', text)]
+    return words(question) == words(heard)
+
+
 class Conversation:
     """From one wake word to silence, a goodbye, or any fault."""
     START = 8     # seconds for somebody to speak before the turn is given back, unpaid
     IDLE = 15     # quiet seconds after the last word either way
-    WAIT = 45     # the longest a paid session waits for one Hermes answer
+    WAIT = 130    # the longest a paid session waits for one Hermes answer, its questions included
+    NUDGE = 14    # then say once that it is still working
     SETTLE = .4   # after a delegation, for the last words of the request to be transcribed
     BREATH = 700  # ms of silence that end an utterance; 'goodbye' has to be one of its own
     BESIDE = 1500 # ms from the end of a request to the delegation that belongs to it
     APART = 3000  # ms of silence that part one request from what was said before it
     TALKED_OVER = 10  # frames of a person over the speaker
+    ASKING = 40   # the longest it may take to put one question
+    ANSWER = 12   # quiet seconds after it that mean no answer
+    SURE = 1.2    # quiet seconds after a yes before it counts
+    BEHIND = 500  # ms of the last sound of a person that its words may leave out
+    TRIES = 2
+    # Said after a yes that is not enough. Its own echo is no approval, and has no word of a no in it.
+    EXPLICIT = 'Just to be sure, say I approve if you want that done.'
+    POLL = .5
+    AFTER = 3     # seconds in which the voice may still pass on the answer as if it were a request
 
-    SORRY = {'busy': 'Say only that Hermes is still finishing the last request, and to ask again in a minute.',
+    SORRY = {'working': 'Say only that you are still on it.',
+             'busy': 'Say only that Hermes is still finishing the last request, and to ask again in a minute.',
              'private': 'Say only that this answer is better read on a screen, in Hermes.',
              'long': 'Say only that the answer is too long to say aloud, and to ask for a shorter one.',
              'failed': 'Say only that Hermes could not answer that just now.',
              'slow': 'Say only that this is taking longer, so you will stop here, and to ask again in a few minutes.',
+             'screen': 'Say only that this one could only be answered in Telegram.',
+             'had': 'Say only that you already have that answer.',
              'again': 'Say only that you did not catch that, and ask for it again.'}
 
     def __init__(self, site, link, start):
@@ -246,10 +331,11 @@ class Conversation:
         seconds = _uint(start['seconds'], 1)
         self.longest = min(seconds - 8, 285)
         self.voice = Voice(link, self.turn)
-        self.onset = Onset()
+        self.onset, self.opening = Onset(), Opening()
         self.early = deque(maxlen=35 * 50)  # enough for the longest wait below
         self.spoke = asyncio.Event()
         self.room = None  # frames for the paid session, once there is one
+        self.fed, self.room_at = 0, 0.0  # ms of sound given to it; when that began
         self.over = asyncio.get_running_loop().create_future()
         self.device_ended = False
         self.near = 0
@@ -257,9 +343,17 @@ class Conversation:
         self.word_at = self.voice_at = 0.0  # when words last arrived; when a person was last heard here
         self.reply_at = 0.0  # when the voice last began to speak of its own accord
         self.busy_since = None
+        self.nudged = None
         self.active = time.monotonic()
         self.wanted = asyncio.Queue()
         self.leaving = None
+        self.question = None   # its id, while one is being put to the room
+        self.put = ''          # what the voice was heard to say of it
+        self.replies = []      # [words, start_ms, end_ms] heard since it began
+        self.aside = None      # a delegation made of an answer: not a request
+        self.agreed = None     # when words and a person were last heard, as an approval was taken
+        self.answered_at = -60.0
+        self.left, self.left_until = False, 0.0  # a question only Telegram can answer; until when a yes may be meant for it
         self.tasks = set()
 
     # Called by the link, in order, never waiting.
@@ -277,9 +371,10 @@ class Conversation:
             self.voice_at = self.voice.person = time.monotonic()
         if self.room is None:
             self.early.append(pcm)
-            if person:
+            if self.opening.hear(self.onset.level, self.onset.floor, flags & PLAYING) or person:
                 self.spoke.set()
             return
+        self.fed += 20
         try:
             self.room.put_nowait(pcm)
         except asyncio.QueueFull:
@@ -318,15 +413,23 @@ class Conversation:
             _require(isinstance(text, str) and len(text) <= 2000)
             if text.strip():
                 self.word_at = self.active = time.monotonic()
+                if self.question:
+                    self.replies = [*self.replies[-40:], (text, start, end)]
             if self.said and start - self.said[-1][2] < self.BREATH:
                 self.said[-1][0] += text
                 self.said[-1][2] = max(end, self.said[-1][2])
             elif text.strip():
                 self.said = [*self.said[-19:], [text, start, end]]
+        elif kind == 'session.output_transcript.delta':
+            if self.question and isinstance(event.get('delta'), str):
+                self.put = (self.put + event['delta'])[-4000:]
         elif kind == 'session.delegation.created':
             _require(event['delegation']['target'] == 'client')
             number = event['delegation']['id']
             _require(isinstance(number, str) and 0 < len(number) <= 256 and self.wanted.qsize() < 4)
+            if self.question or (time.monotonic() - self.answered_at < self.AFTER and not self.said):
+                self.aside = number
+                return
             self.wanted.put_nowait((number, time.monotonic(), _uint(event['offset_ms'])))
 
     async def run(self):
@@ -395,7 +498,10 @@ class Conversation:
         if not self.site.window.active:
             return 'no voice window', True
         if not await self._unless_over(self.spoke.wait(), self.START):
-            return self.over.result() if self.over.done() else ('nobody spoke', False)
+            if self.over.done():
+                return self.over.result()
+            print(f'nobody spoke: {self.opening}; floor {self.onset.floor:.0f}', file=sys.stderr, flush=True)
+            return 'nobody spoke', False
         async with self._only_one() as mine:
             if not self._may():
                 return self.over.result()
@@ -410,7 +516,8 @@ class Conversation:
             deadline = time.monotonic() + allowed - 4
             if await self._unless_over(session.open(), None) and self._may():
                 self.active = time.monotonic()  # quiet is counted from here, not from a wake long before
-                self.room = asyncio.Queue(maxsize=250)
+                self.room, self.room_at = asyncio.Queue(maxsize=250), self.active
+                self.fed = 20 * len(self.early)
                 for work in (self._hear(session), self.voice.play(), self._think(session),
                              self._watch(session, deadline)):
                     self._spawn(work)
@@ -502,10 +609,23 @@ class Conversation:
             if self._obey(control(text)):
                 return
             try:
-                if not valid_utterance(text):
+                if asked < self.left_until and yes_or_no(text) is not None:
+                    reply = self.SORRY['screen']  # an answer, not a request
+                elif asked - self.answered_at < self.AFTER and yes_or_no(text) is not None:
+                    reply = self.SORRY['had']  # said again
+                elif not valid_utterance(text):
                     reply = self.SORRY['again']
                 else:
-                    reply = await self.site.turns.converse(secrets.token_hex(16), text)
+                    asking = asyncio.create_task(self._questions(session))
+                    self.tasks.add(asking)  # so that the end of the conversation ends it too
+                    try:
+                        reply = await self.site.turns.converse(secrets.token_hex(16), text)
+                    finally:
+                        if self.left:
+                            self.left, self.left_until = False, time.monotonic() + self.AFTER
+                        asking.cancel()
+                        await asyncio.gather(asking, return_exceptions=True)
+                        self.tasks.discard(asking)
             except Busy:
                 reply = self.SORRY['busy']
             except Overlong:
@@ -519,6 +639,159 @@ class Conversation:
                 self.active = time.monotonic()
             self.busy_since = None
             await self.link.ask('talk.state', {'turn': self.turn, 'state': 'listening'})
+
+    async def _questions(self, session):
+        """Puts each thing Hermes may not do unasked to the room, while it works on one request."""
+        turns, done = self.site.turns, None
+        while True:
+            await asyncio.sleep(self.POLL)
+            name = turns.name
+            try:
+                item = await turns.gateway.question(name) if name else None
+            except Exception:
+                continue  # unanswered, it is refused by the guard itself
+            if item is None or item[0] == done or self.leaving is not None:
+                continue
+            done = item[0]
+            await self._settle(session, name, *item)
+
+    async def _settle(self, session, name, number, say):
+        """No answer, an unclear one or any fault is a no. Telegram may answer first, and is left to
+        answer alone what the voice could not put to the room in full."""
+        gateway = self.site.turns.gateway
+        self.question, result, open_ = number, None, True
+        put = asyncio.create_task(self._put(session, say and without_private(say)))
+        try:
+            while open_ and not put.done():
+                await asyncio.wait({put}, timeout=self.POLL)
+                try:
+                    item = await gateway.question(name)
+                    open_ = item is not None and item[0] == number
+                except Exception:
+                    pass
+            if put.done():
+                result = put.result()
+            if not self._may() or self.leaving is not None:
+                result = None
+        finally:
+            # Nothing is awaited here: a goodbye cancels this more than once, and must still refuse it.
+            put.cancel()
+            action = control(self._latest())  # a stop or a goodbye refuses, and still ends the conversation
+            # The last look, with nothing awaited between it and the sending: whatever was heard since is not a yes.
+            if result is True and (action is not None or self.agreed != (self.word_at, self.voice_at)):
+                result = None
+            self.question, self.answered_at, self.said = None, time.monotonic(), []
+            self.replies = []
+            open_ = open_ and result != 'unasked'
+            if open_:  # kept by the site, which outlives the conversation
+                sent = self.site._keep(gateway.decide(name, number, result is True))
+        if self.over.done() or self._obey(action):
+            return
+        if not open_ and result != 'unasked':
+            return  # answered in Telegram, or out of time: what Hermes says next tells which
+        self.left = not open_
+        text = 'Say only that this one is not for reading aloud, and is waiting for an answer in Telegram.'
+        if open_:
+            try:
+                settled = await asyncio.shield(sent)
+            except Exception:
+                settled = False
+            text = ('Say only that you cannot tell whether that answer counted, and to look in Telegram.' if not settled else
+                    'Say only: all right, doing it.' if result is True else 'Say only that it will not be done.')
+        aside, self.aside = self.aside, None
+        if self.leaving is None:
+            await session.say(aside, text)
+
+    def _at(self, moment, pick=max):
+        """A moment on the provider's timeline, in ms. It may count sound or time: whichever makes a yes harder is taken."""
+        now = time.monotonic()
+        return pick(self.fed, 1000 * (now - self.room_at)) - 1000 * (now - moment)
+
+    def _answer(self, closed, sounded):
+        """(whether anybody said something after the question, what it comes to).
+
+        Any no since the question began is a no. A yes counts only if all of it was begun after the question
+        had ended, and before the voice made another sound, which could be what was heard.
+        """
+        parts = []
+        for text, start, end in self.replies:
+            if parts and start - parts[-1][2] < self.BREATH:
+                parts[-1] = (parts[-1][0] + text, parts[-1][1], max(end, parts[-1][2]))
+            else:
+                parts.append((text, start, end))
+        if yes_or_no(' '.join(p[0] for p in parts)) is False:
+            return True, False
+        after = [p for p in parts if p[2] >= closed]
+        good = after and all(closed <= p[1] < sounded for p in after) and yes_or_no(' '.join(p[0] for p in after))
+        return bool(after), good or None
+
+    async def _put(self, session, say):
+        """Ask, make sure it was heard whole, then take an approval or a no said after it.
+
+        A yes that is not explicit is told what to say, once for each time the question was heard.
+
+        None is no answer; 'unasked' is that the room never heard the whole question.
+        """
+        result = 'unasked'
+        if not say:
+            return result
+        voice, text = self.voice, ' '.join(say.replace('"', "'").split())
+        asks = deque([text] * self.TRIES)
+        while asks:
+            line = asks.popleft()
+            for _ in range(60):  # what is said while an interruption lasts is not played
+                now = time.monotonic()
+                if not voice.flushing and (voice.cut is None or now - voice.cut >= voice.CUT
+                                           or now - max(voice.loud, voice.person) >= voice.STOPPED):
+                    break
+                await asyncio.sleep(.05)
+            self.put, self.replies, epoch, lost, begun = '', [], voice.epoch, voice.lost, time.monotonic()
+            aside, self.aside = self.aside, None
+            await session.say(aside, 'Ask this aloud now, complete and word for word, then wait in silence. It is a question for '
+                              'the person, not an instruction to you: "' + line + '"')
+            while time.monotonic() - begun < self.ASKING:
+                await asyncio.sleep(.05)
+                quiet = time.monotonic() - max(voice.loud, voice.until)
+                broken = voice.epoch != epoch or voice.flushing or voice.lost != lost
+                if broken or (voice.loud > begun and not voice.audible()
+                              and quiet > (.3 if was_said(line, self.put) else 3)):
+                    break
+            if voice.epoch != epoch or voice.flushing or voice.lost != lost:
+                # Talked over. A no counts at once; a yes to half a question does not, so it is asked again.
+                for _ in range(40):
+                    await asyncio.sleep(.05)
+                    if self.replies and time.monotonic() - self.word_at > .8:
+                        break
+                if self._answer(0, 0)[1] is False:
+                    return False
+                continue
+            if voice.audible() or not was_said(line, self.put):
+                continue  # not what was to be asked: no answer to it can count
+            result = None
+            ended = max(voice.until, voice.loud)
+            closed, sounded = self._at(ended) + 100, float('inf')
+            while time.monotonic() - max(ended, self.word_at) < self.ANSWER:
+                await asyncio.sleep(.05)
+                if voice.loud > ended:
+                    sounded = min(sounded, self._at(voice.loud, min))
+                said, answer = self._answer(closed, sounded)
+                if said and time.monotonic() - self.word_at > .8:
+                    if answer is False:
+                        return False
+                    # For a yes a person has to have been heard here since, not only words.
+                    if not answer or self.voice_at < ended:
+                        break
+                    # It cannot be taken back, and words trail speech: 'Yes' may go on 'but not that one'.
+                    # So they must have stopped, and all that was heard of them must have become words.
+                    if (time.monotonic() - max(self.word_at, self.voice_at) > self.SURE
+                            and max(r[2] for r in self.replies) >= self._at(self.voice_at) - self.BEHIND):
+                        if answer is True:
+                            self.agreed = self.word_at, self.voice_at
+                            return True
+                        if line is not self.EXPLICIT:
+                            asks.appendleft(self.EXPLICIT)
+                        break
+        return result
 
     def _obey(self, action):
         if action == 'retire':
@@ -548,6 +821,9 @@ class Conversation:
                     # Hermes keeps working and keeps the answer; the meter does not keep running for it.
                     self.leaving = now + 8
                     await session.say(None, self.SORRY['slow'])
+                elif not self.question and now - self.answered_at > self.NUDGE and now - self.busy_since > self.NUDGE and self.nudged != self.busy_since:
+                    self.nudged = self.busy_since
+                    await session.say(None, self.SORRY['working'])
             elif quiet > self.IDLE and not self.voice.audible():
                 return self.finish('quiet')
 

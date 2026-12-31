@@ -16,7 +16,7 @@ from voice_bridge import speech
 
 SCRIPT = 'Is Zeno 42?'
 PCM = b'\x01\x00' * 1200
-OUTPUT = {'voice': 'cedar', 'format': {'type': 'audio/pcm', 'rate': 24000}}
+OUTPUT = {'voice': 'marin', 'format': {'type': 'audio/pcm', 'rate': 24000}}
 
 
 def events(text=SCRIPT):
@@ -81,9 +81,9 @@ class SpeechTest(unittest.IsolatedAsyncioTestCase):
         self.client.ws_connect.return_value.__aenter__.return_value = ws
         return ws
 
-    def test_cedar_is_requested_before_any_script(self):
+    def test_marin_is_requested_before_any_script(self):
         update, _ = speech.request_pair(SCRIPT, '')
-        self.assertEqual(update['session']['audio']['output']['voice'], 'cedar')
+        self.assertEqual(update['session']['audio']['output']['voice'], 'marin')
 
     async def test_no_implicit_alloy_fallback(self):
         frames = events()

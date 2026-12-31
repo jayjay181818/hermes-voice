@@ -36,17 +36,37 @@ def spoken_text(text: str) -> str:
 
 # Obvious private details that a spoken answer must not carry. A net for the plain cases, not a
 # judgement of what is personal: the owner accepted the rest with the window's terms.
-_PRIVATE = re.compile(
+_DETAIL = (
     r"(?<![\d.])(?!(?:19|20)\d\d[ -])(?:\d[ -]?){6,}|(?:\+|\b0)\d(?:[ .-]?\d){7,}"
     r"|(?-i:\b\d{1,4}[A-Za-z]? (?:[A-Z][a-z]+ ){1,3}(?:Street|St|Road|Rd|Avenue|Ave|Lane|Drive|Close|Way|Court|"
     r"Gardens|Crescent|Place|Terrace|Grove|Square)\b)|[\w.+-]+@[\w-]+\.\w|https?://|\b(?:\d{1,3}\.){3}\d{1,3}\b"
-    r"|\b[A-Z]{1,2}\d[A-Z\d]? ?\d[A-Z]{2}\b|\b(?=\w*\d)(?=\w*[A-Za-z])[\w-]{16,}\b"
-    r"|\b(?:password|passcode|passphrase|pin (?:is|code|number)|api key|access token|secret key|sort code|"
-    r"account number|card number|national insurance|recovery (?:code|phrase)|security code)\b", re.I)
+    r"|\b[A-Z]{1,2}\d[A-Z\d]? ?\d[A-Z]{2}\b|\b(?=\w*\d)(?=\w*[A-Za-z])[\w-]{16,}\b")
+_LABEL = (
+    r"\b(?:password|passcode|passphrase|pin (?:is|code|number)|api key|access token|secret key|sort code|"
+    r"account number|card number|national insurance|recovery (?:code|phrase)|security code)\b")
+_PRIVATE = re.compile(_DETAIL + '|' + _LABEL, re.I)
 
 
 def private(text):
     return _PRIVATE.search(unicodedata.normalize('NFKC', text)) is not None
+
+
+# As in guard/voice_guard.py: a question with such a word in it is never said.
+_SECRET = re.compile(
+    r'passw|passphrase|secret|credential|token|mnemonic|maiden name|national insurance|(?:account|card|routing) number'
+    r'|security (?:answer|question)|(?<![a-z])(?:[a-z]*(?:key|code|pin|pass|pwd|pw|otp)|key(?:pad|card|phrase)|p i n|cv[vc]'
+    r'|combination|combo|auth|authori[sz]ation|bearer|cookie|jwt|seed|iban)s?(?![a-z])', re.I)
+
+
+def without_private(text):
+    """A question has to be asked even about these; it says that something was left out.
+
+    None if it has a word that goes with a secret: taking out the word would leave the secret."""
+    text = ''.join(c if c.isprintable() else ' ' for c in unicodedata.normalize('NFKC', text))
+    title, _, detail = text.partition(': ')   # a tool's own name may have such a word in it
+    if _SECRET.search(re.sub(r'[\W_]+', ' ', detail or title)):
+        return None
+    return re.sub(_DETAIL, ' a private detail ', text, flags=re.I)
 
 
 class Unpublishable(ValueError):
@@ -105,6 +125,31 @@ class Gateway:
         if payload.get('object') != 'response':
             raise ValueError('not a guarded response')
         return answer(payload, limit)
+
+
+    async def _approval(self, body):
+        async with asyncio.timeout(4), self.http.post(
+                'http://127.0.0.1:8642/v1/voice/approval', json=body, allow_redirects=False,
+                headers=self.headers) as response:
+            if response.status != 200 or response.headers.getall('X-Voice-Guard', []) != ['1']:
+                raise ValueError('voice guard unavailable')
+            return await response.json()
+
+    async def question(self, name):
+        """What this conversation's request is waiting to be told yes or no to, as (id, words), or None.
+
+        No words: it cannot be asked aloud, and waits for Telegram."""
+        item = (await self._approval({'conversation': name}))['question']
+        if item is None:
+            return None
+        number, say = item['id'], item['say']
+        if not (isinstance(number, str) and re.fullmatch('[a-f0-9]{32}', number)
+                and (say is None or isinstance(say, str) and 0 < len(say) <= 600)):
+            raise ValueError('invalid question')
+        return number, say
+
+    async def decide(self, name, number, approve):
+        return (await self._approval({'conversation': name, 'id': number, 'approve': approve}))['settled'] is True
 
 
 def answer(payload, limit=600):

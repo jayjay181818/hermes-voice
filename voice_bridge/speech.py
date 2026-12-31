@@ -19,7 +19,7 @@ import aiohttp
 STT = 'gpt-transcribe'
 TTS = 'gpt-realtime-2.1-mini'
 LIVE = 'gpt-live-1.2'  # Separate protocol; never a renderer on the turns endpoint.
-DEFAULT_VOICE = 'cedar'
+DEFAULT_VOICE = 'marin'
 _OUTPUT = {'voice': DEFAULT_VOICE, 'format': {'type': 'audio/pcm', 'rate': 24000}}
 _MAX_PCM = 30 * 48000
 _STT_TIMEOUT = 16

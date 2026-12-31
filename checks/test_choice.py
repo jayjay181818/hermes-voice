@@ -43,14 +43,14 @@ class Choice(unittest.IsolatedAsyncioTestCase):
             listen.assert_not_awaited()
         self.assertFalse((self.root / 'state.db').exists())
 
-    def test_default_live_session_is_cedar_and_client_delegated(self):
+    def test_default_live_session_is_marin_and_client_delegated(self):
         from voice_bridge.choice import resolve, live_start
         self.assertEqual(resolve(self.cfg), 'gpt-live-1.2')
         event = live_start(self.cfg)
         self.assertEqual(event['type'], 'session.start')
         session = event['session']
         self.assertEqual(session['model'], 'gpt-live-1.2')
-        self.assertEqual(session['audio']['output']['voice'], 'cedar')
+        self.assertEqual(session['audio']['output']['voice'], 'marin')
         self.assertEqual(session['delegation'], {'type': 'client'})
         self.assertEqual(session['audio']['format'], {'type': 'audio/pcm', 'rate': 16000})
         self.assertNotIn('tools', session)
@@ -76,7 +76,7 @@ class Choice(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(owner.called)
         self.assertEqual(load(self.root), dict(self.cfg, mode='gpt-live-1.2'))
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(live_start(load(self.root))['session']['audio']['output']['voice'], 'cedar')
+        self.assertEqual(live_start(load(self.root))['session']['audio']['output']['voice'], 'marin')
 
     def test_reject_ambiguous_input_and_unsupported_settings(self):
         from voice_bridge.choice import load, resolve
@@ -138,7 +138,7 @@ class Choice(unittest.IsolatedAsyncioTestCase):
         def status(model):
             out = subprocess.check_output(cmd, cwd=self.root, env=env, stdin=subprocess.DEVNULL,
                                           timeout=5, text=True)
-            self.assertIn('Selected: ' + model + ' / cedar', out)
+            self.assertIn('Selected: ' + model + ' / marin', out)
         status(live)
         refused = subprocess.run(cmd + ['--set', mini], cwd=self.root, env=env,
                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=5)

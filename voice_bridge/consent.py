@@ -1,4 +1,8 @@
-"""Owner review on a private socket. Only the owner workstation holds a signing key."""
+"""Owner review on a private socket. The owner workstation holds the owner's signing key.
+
+An optional second key, kept by the owner's own assistant on this host, can open a window
+when the owner tells it to in a signed-in chat. It can approve nothing else.
+"""
 import asyncio
 import base64
 import json
@@ -12,13 +16,16 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 TERMS = ('While this window is open, anyone near the speaker can talk to personal Hermes, and it can '
          'answer aloud from its memory without asking you. During a conversation the sound of the room and '
-         'the answers go to OpenAI, on your account. Tools stay blocked. A wake word proves nothing.')
+         'the answers go to OpenAI, on your account. Lookups and lights run '
+         'at once; anything else it tries is asked aloud first, and a yes from ANYONE near the speaker, '
+         'or a sound like one, approves it: messages, spending, deleting and commands included. '
+         'A wake word or a voice proves nothing.')
 
 
 class Window:
     """One owner-signed permission for ordinary live conversation. Kept in memory only.
 
-    It never permits a tool. A restart, its end, or 'close' leaves it shut. Wall and
+    It approves no tool call. A restart, its end, or 'close' leaves it shut. Wall and
     monotonic time both have to agree: one of them can stop while the host sleeps.
     """
     LONGEST = 12 * 3600  # whatever the settings say
@@ -46,12 +53,14 @@ class Window:
 
 
 class Consent:
-    def __init__(self, owner, scope, seconds=30, window=None):
+    def __init__(self, owner, scope, seconds=30, window=None, desk=None):
         if not isinstance(owner, Ed25519PublicKey) or not 0 < seconds <= 60:
+            raise ValueError('review configuration')
+        if desk is not None and not isinstance(desk, Ed25519PublicKey):
             raise ValueError('review configuration')
         self.owner, self.scope, self.seconds = owner, scope, seconds
         self.pending = {}
-        self.window = window
+        self.window, self.desk = window, desk
 
     async def ask(self, stage, text, turn, *, channel='speaker'):
         if self.pending or stage not in ('submit','publish') or channel not in ('speaker','typed'):
@@ -125,9 +134,14 @@ class Consent:
         writer.write(wire)
         await writer.drain()
         reply = await reader.readline()
-        try:
-            self.owner.verify(base64.b64decode(reply.strip(), validate=True), wire)
-        except (InvalidSignature, ValueError):
+        for key in (self.owner, self.desk):
+            try:
+                if key is not None:
+                    key.verify(base64.b64decode(reply.strip(), validate=True), wire)
+                    break
+            except (InvalidSignature, ValueError):
+                pass
+        else:
             return
         if time.time() < envelope['expires']:
             self.window.open(envelope['seconds'])
